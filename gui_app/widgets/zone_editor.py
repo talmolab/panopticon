@@ -1,9 +1,12 @@
 """The zone editor: name zones and draw them on any camera, for paradigm
 blocks ticked In zone.
 
-A zone is the area a block listens to: the block pulses while a mouse is in
-any of the zone's shapes. One laser needs one zone; a second zone is for a
-block that should follow a different area.
+A zone is the area a block listens to: the block pulses while an animal
+counts for the zone. The zone's pose rule (gui_app/pose_rules.py) says which
+animals count: by default one whose body centre is in any of the zone's
+shapes, and with a pose model, any rule of its keypoints. One laser needs one
+zone; a second zone is for a block that should follow a different area or
+pose.
 
 The Stimulation editor opens it when a block is created with In zone ticked,
 when In zone is ticked on a selected block, and on a double click on a zone
@@ -25,8 +28,11 @@ On the draw page, the tools are Select, Polygon, Rectangle and Ellipse:
   move a polygon's corner. Ctrl+C and Ctrl+V copy and paste, Delete removes.
 
 Shapes of other zones on the same camera are shown dimmed; a click on one
-with Select switches to its zone. The live tracker's mice are marked in lime. Coordinates are kept in
-the camera's full-resolution pixels; the views only scale them.
+with Select switches to its zone. The live tracker's mice are marked in lime,
+with their keypoints when the model gives them, and ringed in the zone's
+colour while they count for the zone being drawn. Counts when, under the
+zone list, picks the zone's pose rule. Coordinates are kept in the camera's
+full-resolution pixels; the views only scale them.
 """
 import copy
 
@@ -35,14 +41,15 @@ from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (QBrush, QColor, QFont, QIcon, QImage,
                          QKeySequence, QPainter, QPainterPath, QPen,
                          QPixmap, QPolygonF)
-from PyQt5.QtWidgets import (QButtonGroup, QDialog, QGraphicsItem,
-                             QGraphicsPixmapItem, QGraphicsScene,
-                             QGraphicsView, QGridLayout, QHBoxLayout, QLabel,
-                             QListWidget, QListWidgetItem, QMessageBox,
-                             QPushButton, QStackedWidget, QVBoxLayout,
-                             QWidget)
+from PyQt5.QtWidgets import (QButtonGroup, QComboBox, QDialog,
+                             QGraphicsItem, QGraphicsPixmapItem,
+                             QGraphicsScene, QGraphicsView, QGridLayout,
+                             QHBoxLayout, QLabel, QListWidget,
+                             QListWidgetItem, QMessageBox, QPushButton,
+                             QStackedWidget, QVBoxLayout, QWidget)
 
 from gui_app.closed_loop import (MOUSE_COLOUR, ZONE_COLOURS, Shape, Zone)
+from gui_app.pose_rules import BUILT_IN, DEFAULT_RULE
 from gui_app.stim_compiler import ZONE_NAMES
 
 #: Milliseconds between refreshes of the camera images and the mice.
@@ -130,7 +137,9 @@ def paint_zone(p: QPainter, zone: Zone, to_view, scale: float,
         q = to_view(x0, y0)
         p.setPen(QPen(col, 1))
         p.setFont(QFont("Segoe UI", 9, QFont.Bold))
-        p.drawText(QPointF(q.x() + 3, q.y() - 4), zone.name)
+        label = zone.name if zone.rule == DEFAULT_RULE else (
+            f"{zone.name} · {zone.rule}")
+        p.drawText(QPointF(q.x() + 3, q.y() - 4), label)
 
 
 # ------------------------------------------------------------------ shapes
@@ -300,6 +309,7 @@ class DrawView(QGraphicsView):
         self._draft: list | None = None   # polygon corners, or a box start
         self._preview: QPointF | None = None
         self._mice: list = []
+        self._counts: list = []
 
     # ------------------------------------------------------------ content
     def set_frame(self, frame) -> None:
@@ -309,8 +319,11 @@ class DrawView(QGraphicsView):
         self._bg.setPixmap(QPixmap.fromImage(img))
         self._bg.setScale(self.full_w / max(img.width(), 1))
 
-    def set_mice(self, dets) -> None:
+    def set_mice(self, dets, counts=None) -> None:
+        """The tracker's mice, [x, y, confidence(, keypoints)], and per
+        mouse whether it counts for the zone being drawn."""
         self._mice = list(dets or [])
+        self._counts = list(counts or [])
         self.viewport().update()
 
     def show_zones(self, zones: dict, camera: str, current: str | None):
@@ -355,10 +368,25 @@ class DrawView(QGraphicsView):
         r = 7.0 / s
         pen = QPen(QColor(MOUSE_COLOUR), 2)
         pen.setCosmetic(True)
-        p.setPen(pen)
-        p.setBrush(Qt.NoBrush)
-        for x, y, _c in self._mice:
-            p.drawEllipse(QPointF(x, y), r, r)
+        dot = QColor(MOUSE_COLOUR)
+        dot.setAlpha(170)
+        for i, d in enumerate(self._mice):
+            if len(d) > 3 and d[3]:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(dot))
+                for k in d[3]:
+                    if k is not None:
+                        p.drawEllipse(QPointF(k[0], k[1]), 2.5 / s, 2.5 / s)
+            p.setBrush(Qt.NoBrush)
+            counted = (self.zone is not None and i < len(self._counts)
+                       and self._counts[i])
+            if counted:
+                ring = QPen(zone_colour(self.zone), 4)
+                ring.setCosmetic(True)
+                p.setPen(ring)
+                p.drawEllipse(QPointF(d[0], d[1]), r * 1.6, r * 1.6)
+            p.setPen(pen)
+            p.drawEllipse(QPointF(d[0], d[1]), r, r)
         if self._draft and self.zone:
             col = zone_colour(self.zone)
             dpen = QPen(col, 2, Qt.DashLine)
@@ -552,7 +580,7 @@ class ZoneEditor(QDialog):
     def __init__(self, zones: dict, width: int, height: int, n_cameras: int,
                  get_frames, get_tracking=None, watch=None,
                  current: str | None = None, choose: bool = False,
-                 locked: bool = False, parent=None):
+                 locked: bool = False, get_rules=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Zones")
         self.setMinimumSize(980, 640)
@@ -564,6 +592,8 @@ class ZoneEditor(QDialog):
         self._get_frames = get_frames
         self._get_tracking = get_tracking or (lambda: {})
         self._watch = watch or (lambda cams: None)
+        # (pose rules by name, why the rule file could not be read or None).
+        self._get_rules = get_rules or (lambda: (dict(BUILT_IN), None))
         self._locked = bool(locked)
         self._clipboard: list = []
         self._cam: int | None = None
@@ -592,10 +622,28 @@ class ZoneEditor(QDialog):
         self.del_btn.clicked.connect(self._on_delete_zone)
         left.addWidget(self.new_btn)
         left.addWidget(self.del_btn)
+        pose_lbl = QLabel("Counts when")
+        pose_lbl.setStyleSheet("color: #aab; margin-top: 6px;")
+        left.addWidget(pose_lbl)
+        self.pose_box = QComboBox()
+        self.pose_box.setToolTip("The zone's pose rule: which tracked "
+                                 "animals count for it")
+        self.pose_box.setStyleSheet(
+            "QComboBox { background: #1a1a30; border: 1px solid #444; "
+            "padding: 3px 6px; }")
+        self.pose_box.currentIndexChanged.connect(self._on_pose_picked)
+        left.addWidget(self.pose_box)
+        self.pose_note = QLabel("")
+        self.pose_note.setWordWrap(True)
+        self.pose_note.setMaximumWidth(240)
+        self.pose_note.setStyleSheet("color: #8a8aa8; font-size: 11px;")
+        left.addWidget(self.pose_note)
         about = QLabel("A zone is the area a block listens to: the block "
-                       "pulses while a mouse is in any of the zone's shapes. "
-                       "One laser needs one zone. Make another only for a "
-                       "block that should follow a different area.")
+                       "pulses while an animal counts for the zone, by "
+                       "default while its body centre is in one of the "
+                       "zone's shapes. One laser needs one zone. Make "
+                       "another only for a block that should follow a "
+                       "different area or pose.")
         about.setWordWrap(True)
         about.setMaximumWidth(240)
         about.setStyleSheet("color: #8a8aa8; font-size: 11px;")
@@ -709,8 +757,11 @@ class ZoneEditor(QDialog):
         for name in sorted(self._zones):
             z = self._zones[name]
             n = sum(1 for s in z.shapes if s.usable)
-            item = QListWidgetItem(f"Zone {name}  ·  {z.camera}  ·  {n} "
-                                   f"shape{'s' if n != 1 else ''}")
+            text = (f"Zone {name}  ·  {z.camera}  ·  {n} "
+                    f"shape{'s' if n != 1 else ''}")
+            if z.rule != DEFAULT_RULE:
+                text += f"\n      {z.rule}"
+            item = QListWidgetItem(text)
             pm = QPixmap(14, 14)
             pm.fill(zone_colour(name))
             item.setIcon(QIcon(pm))
@@ -852,6 +903,55 @@ class ZoneEditor(QDialog):
         sel = self.chosen()
         self._fill_list(sel if sel in self._zones else name)
 
+    # -------------------------------------------------------- pose rules
+    def _fill_pose_box(self) -> None:
+        """The pose rules, with the selected zone's picked. A rule the zone
+        names and nobody defines is listed too, marked as such, so the
+        zone keeps it until another is picked."""
+        name = self.chosen()
+        z = self._zones.get(name) if name else None
+        try:
+            rules, error = self._get_rules()
+        except Exception as e:
+            rules, error = dict(BUILT_IN), f"{type(e).__name__}: {e}"
+        names = [DEFAULT_RULE] + sorted(n for n in rules if n != DEFAULT_RULE)
+        want = z.rule if z is not None else DEFAULT_RULE
+        if want not in rules:
+            names.append(want)
+        self.pose_box.blockSignals(True)
+        self.pose_box.clear()
+        for n in names:
+            r = rules.get(n)
+            self.pose_box.addItem(n if r is not None else
+                                  f"{n} (not defined)", n)
+            tip = (r.doc or n) if r is not None else (
+                "No rule file defines this rule, so it counts no animal.")
+            if r is not None and r.nodes:
+                tip += f"\nReads: {', '.join(r.nodes)}"
+            if r is not None and r.source != "built-in":
+                tip += f"\nFrom: {r.source}"
+            self.pose_box.setItemData(self.pose_box.count() - 1, tip,
+                                      Qt.ToolTipRole)
+        self.pose_box.setCurrentIndex(names.index(want))
+        self.pose_box.setEnabled(z is not None and not self._locked)
+        self.pose_box.blockSignals(False)
+        r = rules.get(want)
+        note = (r.doc if r is not None else
+                "No rule file defines this rule, so it counts no animal.")
+        if error:
+            note += f"  The rule file could not be read: {error}"
+        self.pose_note.setText(note if z is not None else "")
+
+    def _on_pose_picked(self, index: int) -> None:
+        name = self.chosen()
+        if self._locked or name not in self._zones or index < 0:
+            return
+        rule = self.pose_box.itemData(index)
+        self._zones[name].pose = None if rule == DEFAULT_RULE else rule
+        self._sync_from_view()
+        self._fill_list(name)
+        self._fill_pose_box()
+
     # ------------------------------------------------------------- tools
     def set_tool(self, tool: str) -> None:
         if self._locked:
@@ -910,6 +1010,11 @@ class ZoneEditor(QDialog):
         self.new_btn.setEnabled(not self._locked)
         self.del_btn.setEnabled(not self._locked and self.chosen() is not None)
         name = self.chosen()
+        if self.pose_box.currentData() != (
+                self._zones[name].rule if name in self._zones
+                else DEFAULT_RULE) or self.pose_box.isEnabled() != (
+                name in self._zones and not self._locked):
+            self._fill_pose_box()
         if self._choose:
             self.ok_btn.setText(f"Use zone {name}" if name else "Done")
             self.ok_btn.setEnabled(name is not None)
@@ -937,7 +1042,8 @@ class ZoneEditor(QDialog):
             if self._cam < len(frames):
                 self.view.set_frame(frames[self._cam])
             cam = (track.get("cameras") or {}).get(f"cam{self._cam + 1}", {})
-            self.view.set_mice(cam.get("dets", []))
+            self.view.set_mice(cam.get("dets", []),
+                               (cam.get("counts") or {}).get(self.view.zone))
         status = track.get("status")
         if status == "running":
             cam = (track.get("cameras") or {}).get(
@@ -950,6 +1056,9 @@ class ZoneEditor(QDialog):
                 else "Tracker running")
         elif status == "error":
             self.status.setText(f"Tracker error: {track.get('error')}")
+        problem = (track.get("rule_problems") or {}).get(self.chosen())
+        if problem:
+            self.status.setText(self.status.text() + f"  ·  {problem}")
         elif status == "starting":
             self.status.setText("Starting the tracker…")
         else:

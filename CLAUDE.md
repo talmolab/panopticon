@@ -758,7 +758,7 @@ and no Qt.
 
 ## Closed loop
 
-A block ticked In zone pulses only while a mouse is in its zone: shapes
+A block ticked In zone pulses only while an animal counts for its zone: shapes
 (polygons, rectangles, ellipses) drawn on one camera and named by a letter
 of `stim_compiler.ZONE_NAMES`. The zones belong to the paradigm. The
 Stimulation editor draws them in the zone editor (`widgets/zone_editor.py`)
@@ -835,6 +835,34 @@ each zone's state to the board.
   loading a stale engine. The input's free dimensions are fixed to one
   padded frame for that build. A worker whose session did not get the
   TensorRT provider refuses to start rather than run on CUDA.
+- A top-down export (centroid and centered-instance models together) also
+  gives `peaks` and `peak_vals`. The worker adds each detection's keypoints
+  as a fourth item, one `[x, y, confidence]` or None per node, None where
+  the export's peak threshold left NaN, so no NaN crosses the pipe. Node
+  names come from the export's metadata (`tracker_worker.export_metadata`),
+  and the ready line carries them as `nodes`. The export's centroids are the
+  centroid model's, so a zone on the default rule decides as the centroid
+  model did. The rig's pose export fails in TensorRT fp32 on the RTX 5080
+  (CUDA 716, misaligned address, at the first run), so it runs in fp16.
+- Which animals count for a zone is its pose rule (`gui_app/pose_rules.py`),
+  named on the zone (`Zone.pose`, None for `DEFAULT_RULE`, which tests the
+  centroid). A zone on the default rule writes no `pose` key, so older
+  paradigm files and records read as before. Rules run in the window's
+  process, on the loop thread under the loop's lock, for every confident
+  animal of every tracked frame, so a rule must be quick and never wait. A
+  rule that raises counts that animal out (`ZoneLogic.rule_errors`) and the
+  record counts it: an exception that reached the loop thread would end it
+  and leave the zones to the watchdog. A zone whose rule no file defines
+  counts nobody (`_NO_RULE`). Record refuses it, and a rule whose `nodes`
+  the model lacks (`ClosedLoop.rule_problems`), since either zone would
+  never turn on.
+- The rule file (`closed_loop.pose_rules`) is the lab's own code, run in
+  Panopticon's process. `pose_rules.available` reads it again only when its
+  modification time or size changes, and a file that fails leaves the
+  built-in rules and its error. A changed file takes effect at
+  `ClosedLoop.set_zones`, which Record's refusal check and the arm both
+  call, so a recording runs the rules its check passed. Built-in rule names
+  cannot be taken by a file.
 - Zones are never restored at launch: they decide what reaches the board,
   and the arena moves between sessions. They travel with the paradigm's file
   (Save and Load), and `closed_loop.zones_from_dict` refuses zones drawn on
@@ -846,8 +874,8 @@ each zone's state to the board.
   the board holds only its letter.
 - Apply refuses a zone block whose zone has no shapes. Record refuses an
   applied paradigm with zone blocks unless the profile has `closed_loop`,
-  every zone it follows has shapes on an open camera, and the tracker is
-  running (`_closed_loop_refusal`). Without them a zone stays off, and the
+  every zone it follows has shapes on an open camera, the tracker is
+  running, and every zone's pose rule can run (`_closed_loop_refusal`). Without them a zone stays off, and the
   recording would be labelled with a paradigm whose zone blocks never ran.
 - A loop that a recording sends through is never replaced, even once it has
   stopped (`_ensure_closed_loop`): its log is the recording's record. A loop
@@ -859,7 +887,10 @@ each zone's state to the board.
   (`closed_loop.ZONE_COLOURS`), and tracked mice in lime. Never white or
   black: both vanish on the cameras' views.
 - The finalize writes `closed_loop.csv` and `closed_loop.json` before
-  `stim_trace.csv`, whose zone steps read the events. A zone step's pulses
+  `stim_trace.csv`, whose zone steps read the events. With a pose model it
+  writes `closed_loop_poses.npz` too: every detection's keypoints, keyed by
+  its row of `closed_loop.csv` and its place in that row's detections, so
+  `pose_rules.read_recording` can replay a rule on the recording. A zone step's pulses
   follow the sketch's anchor (`stim_trace.ZoneModel`): re-entry within a
   period keeps the old phase, and a pulse running at an exit finishes.
   `zone_<letter>_in` and a zone step's pulses are expected, not observed: an

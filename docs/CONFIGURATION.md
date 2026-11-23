@@ -852,9 +852,10 @@ Number, seconds. Default `30`. Reference rig: not set.
 #### `closed_loop`
 
 Mapping. Default `null` (no block). Reference rig:
-`{model: "C:/Users/isaac/.panopticon/models/allcam_centroid_body_20261118_nn035.onnx",
+`{model: "C:/Users/isaac/.panopticon/models/pose_topdown_live_20261120.onnx",
 python: "C:/Users/isaac/.panopticon/tracker-venv-trt/Scripts/python.exe",
-runtime: tensorrt, precision: fp16, min_confidence: 0.3, leave_updates: 5}`.
+runtime: tensorrt, precision: fp16, min_confidence: 0.3, leave_updates: 5,
+pose_rules: profiles/3dpose_pose_rules.py}`.
 
 - Does: Tracks the cameras live, so that a stimulation block ticked **In zone**
   pulses only while a mouse is in its zone, a shape you draw on a camera in
@@ -1437,8 +1438,8 @@ closed_loop:
 
 Text. Default `onnx`.
 
-- Does: `onnx` runs a SLEAP centroid model exported to ONNX on the GPU.
-  `threshold` counts every dark area below the gray level `threshold` and at
+- Does: `onnx` runs a SLEAP centroid or top-down pose model exported to ONNX
+  on the GPU. `threshold` counts every dark area below the gray level `threshold` and at
   least `min_area_px` pixels as a mouse, with no model.
 - Change when: Use `threshold` for a dark animal on a backlit floor when you
   have no model, or to try the closed loop on the simulated rig.
@@ -1449,14 +1450,20 @@ Text. Default `onnx`.
 
 Path. Default `null`; required for the `onnx` tracker.
 
-- Does: The centroid model, exported to ONNX from a model trained on the raw
-  gray frame (`in_channels: 1`). Relative paths start at the Panopticon
-  folder.
+- Does: The model, exported to ONNX from a model trained on the raw gray
+  frame (`in_channels: 1`): a centroid model, or a top-down pose model (a
+  centroid and a centered-instance model exported together), whose keypoints
+  the [pose rules](#closed_looppose_rules) can read. The keypoints' names
+  come from the `export_metadata.json` beside the model, or from a file
+  named after the model with `.export_metadata.json` at the end. Relative
+  paths start at the Panopticon folder.
 - Change when: You train or export the model again.
 - Goes wrong: The tracker refuses a model that takes another number of
   channels, such as one trained on frames stacked with a background and a
   motion channel, and one without `centroids` and `centroid_vals` outputs. The
-  zone editor shows the refusal. A model sees only the views it was trained
+  zone editor shows the refusal. Without the metadata, the keypoints are
+  named `node0`, `node1` and so on, and Record refuses a zone whose pose rule
+  reads a node by its name. A model sees only the views it was trained
   on: one trained on the camera above the arena may miss mice in the side
   views.
 
@@ -1504,8 +1511,9 @@ Number, 0 to 1. Default `0.2`.
 
 Whole number. Default `2`.
 
-- Does: Tracked frames in a row with a mouse in the zone before the zone turns
-  on.
+- Does: Tracked frames in a row in which a mouse counts for the zone before
+  the zone turns on. By default a mouse counts while its centroid is in the
+  zone. The zone's [pose rule](#closed_looppose_rules) can ask for more.
 - Change when: Raise it to steady a zone that flickers while a mouse sits on
   its edge. Each one adds a tracked frame, 0.1 s at 10 per second, to every
   entry.
@@ -1515,8 +1523,8 @@ Whole number. Default `2`.
 
 Whole number. Default `3`.
 
-- Does: Tracked frames in a row without a mouse in the zone before the zone
-  turns off.
+- Does: Tracked frames in a row in which no mouse counts for the zone before
+  the zone turns off.
 - Change when: As `enter_updates`, for every exit.
 - Goes wrong: The loader refuses 0 or less.
 
@@ -1588,6 +1596,24 @@ Path. Default `null` (`.panopticon/tracker-cache` in your home folder).
 - Change when: Your home folder is on a slow or small drive.
 - Goes wrong: Nothing is shared between computers: copying the folder to
   another computer only makes it build again there.
+
+#### `closed_loop.pose_rules`
+
+Path. Default `null` (the built-in rules only).
+
+- Does: A Python file of pose rules. A zone's pose rule says which tracked
+  animals count for it. The zone editor offers this file's rules under
+  **Counts when**, beside the built-in `Body centre in zone` and `Nose in
+  zone`. [Pose rules](CLOSED_LOOP.md#6-pose-rules) shows how to write one.
+  Relative paths start at the Panopticon folder.
+- Change when: You want a zone that turns on for a pose, such as an animal
+  stretched out or rearing, rather than for where its body centre is.
+- Goes wrong: A file that fails to load leaves only the built-in rules, and
+  the zone editor says why under **Counts when**. Record refuses a zone whose
+  rule no file defines, or whose rule reads a node the model does not give.
+  A rule runs for every tracked animal, so a slow rule slows the tracking. A
+  rule that raises counts that animal out, and the recording's warnings say
+  how often it happened.
 
 ## Board config
 

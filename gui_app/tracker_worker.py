@@ -15,6 +15,9 @@ Protocol, one JSON object per line:
 - Each stdin line ``{"seq": n}`` asks for the frame now in shared memory, and
   stdout answers ``{"seq": n, "det": [[x, y, confidence], ...], "ms": t}``,
   with x and y in full-resolution pixels, or ``{"seq": n, "error": ...}``.
+  A top-down pose model adds each animal's keypoints as a fourth item of its
+  detection: per node of the ready line's ``nodes``, ``[x, y, confidence]``
+  or null for a node it did not find.
 - The process exits when stdin closes.
 
 stdout carries only these lines. Everything else goes to stderr, which the
@@ -131,16 +134,62 @@ def engine_folder(root: str, model: str, precision: str, shape) -> Path:
     return Path(root) / name
 
 
-class OnnxCentroidTracker:
-    """A SLEAP centroid model exported to ONNX (sleap-nn export): uint8 frames
-    in, ``centroids`` and ``centroid_vals`` out.
+def export_metadata(model: str) -> dict:
+    """The export_metadata.json that sleap-nn export wrote beside the model:
+    ``<model's stem>.export_metadata.json``, else ``export_metadata.json``
+    in the model's folder. {} when there is none."""
+    m = Path(model)
+    for p in (m.with_name(m.stem + ".export_metadata.json"),
+              m.with_name("export_metadata.json")):
+        if p.is_file():
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except ValueError as e:
+                _log(f"{p} is not JSON ({e}); its node names are not used")
+    return {}
+
+
+def detections(cents, vals, peaks=None, peak_vals=None) -> list:
+    """One frame's detections from a sleap-nn export's outputs, for the
+    first frame of the batch: ``[x, y, confidence]`` per slot with a
+    positive, finite confidence, and with `peaks` and `peak_vals` (a
+    top-down export) the slot's keypoints as a fourth item, ``[x, y,
+    confidence]`` per node, or None for a node below the export's peak
+    threshold (NaN coordinates, confidence 0)."""
+    out = []
+    for i, ((x, y), v) in enumerate(zip(cents[0], vals[0])):
+        if not (np.isfinite(x) and np.isfinite(y) and np.isfinite(v)
+                and v > 0):
+            continue
+        det = [float(x), float(y), float(v)]
+        if peaks is not None:
+            kps = []
+            for (kx, ky), kv in zip(peaks[0][i], peak_vals[0][i]):
+                if np.isfinite(kx) and np.isfinite(ky) and np.isfinite(kv) \
+                        and kv > 0:
+                    kps.append([round(float(kx), 1), round(float(ky), 1),
+                                round(float(kv), 3)])
+                else:
+                    kps.append(None)
+            det.append(kps)
+        out.append(det)
+    return out
+
+
+class OnnxTracker:
+    """A SLEAP model exported to ONNX (sleap-nn export): uint8 frames in,
+    ``centroids`` and ``centroid_vals`` out, and from a top-down export
+    (centroid and centered-instance models together) ``peaks`` and
+    ``peak_vals`` too, the keypoints of each animal.
 
     The frame is padded at the bottom and right to a multiple of `pad_to`,
     which keeps every coordinate where it was. Every slot with a positive
     confidence is returned; the window applies min_confidence. A sleap-nn
-    0.1 export marks nearly every slot valid, and a 0.3.5 export gives the
-    slots at or below its peak threshold a confidence of -1e9 and junk
-    coordinates, which the positive test drops.
+    0.1 export marks nearly every slot valid, a 0.3.5 centroid export gives
+    the slots at or below its peak threshold a confidence of -1e9 and junk
+    coordinates, and a top-down export gives empty slots 0, so the positive
+    test drops them all. The keypoints' names come from the export's
+    export_metadata.json.
 
     ``runtime`` "tensorrt" runs the model through ONNX Runtime's TensorRT
     provider, which builds an engine for this GPU from the .onnx at the first
@@ -211,25 +260,38 @@ class OnnxCentroidTracker:
         missing = {"centroids", "centroid_vals"} - names
         if missing:
             raise ValueError(f"{model} has no output {sorted(missing)}; "
-                             f"expected a sleap-nn centroid export")
+                             f"expected a sleap-nn centroid or top-down "
+                             f"export")
+        self.outputs = ["centroids", "centroid_vals"]
         self.padded = np.zeros(shape, np.uint8)
         self.info = {"tracker": "onnx", "model": model,
                      "runtime": runtime, "precision": precision,
                      "providers": self.sess.get_providers(),
                      "input": list(self.padded.shape)}
+        if {"peaks", "peak_vals"} <= names:
+            self.outputs += ["peaks", "peak_vals"]
+            meta = export_metadata(model)
+            n = {o.name: o for o in
+                 self.sess.get_outputs()}["peak_vals"].shape[-1]
+            nodes = [str(v) for v in meta.get("node_names") or []]
+            if not isinstance(n, int):
+                n = len(nodes)
+            if len(nodes) != n:
+                # Without its names a node cannot be read by a pose rule,
+                # so the rules that read nodes are refused at Record.
+                _log(f"no export_metadata.json with {n} node names beside "
+                     f"{model}; the keypoints are named node0, node1, ...")
+                nodes = [f"node{i}" for i in range(n)]
+            self.info.update(nodes=nodes,
+                             model_type=meta.get("model_type", "topdown"))
         if cache is not None:
             self.info["engine_cache"] = str(cache)
 
     def __call__(self, frame: np.ndarray) -> list:
         h, w = frame.shape
         self.padded[0, 0, :h, :w] = frame
-        cents, vals = self.sess.run(["centroids", "centroid_vals"],
-                                    {self.input_name: self.padded})
-        out = []
-        for (x, y), v in zip(cents[0], vals[0]):
-            if np.isfinite(x) and np.isfinite(y) and np.isfinite(v) and v > 0:
-                out.append([float(x), float(y), float(v)])
-        return out
+        return detections(*self.sess.run(self.outputs,
+                                          {self.input_name: self.padded}))
 
 
 def main(argv=None) -> int:
@@ -254,10 +316,9 @@ def main(argv=None) -> int:
         frame = np.ndarray((args.height, args.width), np.uint8, buffer=shm.buf)
         t0 = time.perf_counter()
         if args.tracker == "onnx":
-            track = OnnxCentroidTracker(args.model, args.pad_to,
-                                        args.height, args.width,
-                                        args.runtime, args.precision,
-                                        args.engine_cache)
+            track = OnnxTracker(args.model, args.pad_to, args.height,
+                                args.width, args.runtime, args.precision,
+                                args.engine_cache)
         else:
             track = ThresholdTracker(args.threshold, args.min_area_px)
         blank = np.full((args.height, args.width), 255, np.uint8)

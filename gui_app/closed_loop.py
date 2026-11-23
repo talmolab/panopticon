@@ -13,6 +13,10 @@ decides the state of every zone on that camera and, during a recording,
 sends it to the board (TeensyController.send_zone), which runs each zone
 block only while its zone is in.
 
+Which tracked animals count for a zone is the zone's pose rule
+(gui_app/pose_rules.py): by default an animal whose centroid lies in the
+zone, and with a top-down pose model, any rule of its keypoints.
+
 The board turns a zone off when no byte for it has come for
 stim_compiler.ZONE_WATCHDOG_MS, so this thread resends every zone's state
 every RESEND_S whether or not a new frame came, and turns a zone off itself
@@ -33,6 +37,9 @@ from pathlib import Path
 
 import numpy as np
 
+from gui_app import pose_rules
+from gui_app.pose_rules import (CLOSED_LOOP_POSES, DEFAULT_RULE,
+                                animal_from_detection)
 from gui_app.stim_compiler import ZONE_NAMES, ZONE_WATCHDOG_MS
 from gui_app.stim_trace import CLOSED_LOOP_NAME
 
@@ -50,11 +57,13 @@ INFER_TIMEOUT_S = 2.0
 #: and frames with no mouse found above this share.
 SLOW_RATE_FRACTION = 0.8
 EMPTY_FRAME_FRACTION = 0.2
-#: Tracker failures a recording's record keeps the reason of; the rest are
-#: counted.
+#: Tracker failures, and pose rule failures, a recording's record keeps the
+#: reason of; the rest are counted.
 MAX_ERRORS = 50
 
 WORKER = Path(__file__).with_name("tracker_worker.py")
+#: The rule of a zone whose rule nobody defines: it counts no animal.
+_NO_RULE = pose_rules.PoseRule("(not defined)", lambda animal, zone: False)
 
 
 class TrackerError(RuntimeError):
@@ -147,11 +156,18 @@ class Shape:
 
 @dataclass
 class Zone:
-    """A named zone: shapes on one camera, any of which counts. A paradigm
-    block ticked In zone names the zone it follows."""
+    """A named zone: shapes on one camera, any of which counts, and the pose
+    rule that says which animals count (None: pose_rules.DEFAULT_RULE). A
+    paradigm block ticked In zone names the zone it follows."""
     name: str
     camera: str
     shapes: list = field(default_factory=list)
+    pose: str | None = None
+
+    @property
+    def rule(self) -> str:
+        """The name of the pose rule the zone follows."""
+        return self.pose or DEFAULT_RULE
 
     def contains(self, x: float, y: float) -> bool:
         return any(s.usable and s.contains(x, y) for s in self.shapes)
@@ -166,8 +182,13 @@ class Zone:
         return int(self.camera[3:]) - 1
 
     def to_dict(self) -> dict:
-        return {"camera": self.camera,
-                "shapes": [s.to_dict() for s in self.shapes]}
+        # A zone on the default rule carries no "pose" key, so its record
+        # reads as it did before pose rules.
+        out = {"camera": self.camera,
+               "shapes": [s.to_dict() for s in self.shapes]}
+        if self.pose and self.pose != DEFAULT_RULE:
+            out["pose"] = self.pose
+        return out
 
 
 def zones_to_dict(zones: dict, width: int, height: int) -> dict:
@@ -204,21 +225,30 @@ def zones_from_dict(d, width: int, height: int,
         if n_cameras and int(cam[3:]) > n_cameras:
             raise ValueError(f"zone {name} is drawn on {cam}, and the rig "
                              f"has {n_cameras} cameras")
+        pose = z.get("pose")
+        if pose is not None and not (isinstance(pose, str) and pose.strip()):
+            raise ValueError(f"zone {name}'s pose rule {pose!r} is not a "
+                             f"rule's name")
         out[name] = Zone(name, cam, [Shape.from_dict(s)
-                                     for s in z.get("shapes", [])])
+                                     for s in z.get("shapes", [])],
+                         pose.strip() if pose else None)
     return out
 
 
 class ZoneLogic:
     """One zone's state from tracked frames of its camera: on after
-    ``enter`` consecutive frames with a confident mouse in the zone, off
-    after ``leave`` consecutive frames without one, and off at once when
-    tracking is lost.
+    ``enter`` consecutive frames in which a confident animal counts for the
+    zone, off after ``leave`` consecutive frames in which none does, and off
+    at once when tracking is lost. Which animals count is the zone's pose
+    rule; by default, those whose centroid lies in the zone.
     """
 
     def __init__(self, min_confidence: float, enter: int, leave: int):
         self.min_confidence = float(min_confidence)
         self.enter, self.leave = int(enter), int(leave)
+        #: Calls of the pose rule that raised, and the newest reason.
+        self.rule_errors = 0
+        self.rule_error: str | None = None
         self.reset()
 
     def reset(self) -> None:
@@ -226,14 +256,29 @@ class ZoneLogic:
         self._run_in = 0
         self._run_out = 0
 
-    def update(self, zone: "Zone | None", kept) -> tuple:
-        """Take one frame's confident detections [(x, y, confidence), ...].
+    def update(self, zone: "Zone | None", kept, rule=None) -> tuple:
+        """Take one frame's confident animals: pose_rules.Animal, or
+        detections [x, y, confidence(, keypoints)]. `rule` is the zone's
+        pose_rules.PoseRule (None: the default rule).
 
-        Returns (inside, state): whether each detection lies in the zone,
-        and the zone state after this frame.
+        Returns (inside, state): whether each animal counts for the zone,
+        and the zone state after this frame. An animal the rule raises on
+        does not count.
         """
-        inside = ([zone.contains(d[0], d[1]) for d in kept]
-                  if zone is not None else [False] * len(kept))
+        rule = rule or pose_rules.BUILT_IN[DEFAULT_RULE]
+        inside = []
+        for a in kept:
+            ok = False
+            if zone is not None:
+                if not isinstance(a, pose_rules.Animal):
+                    a = animal_from_detection(a)
+                try:
+                    ok = rule(a, zone)
+                except Exception as e:
+                    self.rule_errors += 1
+                    self.rule_error = (f"pose rule {rule.name!r}: "
+                                       f"{type(e).__name__}: {e}")
+            inside.append(ok)
         if any(inside):
             self._run_in += 1
             self._run_out = 0
@@ -341,8 +386,11 @@ class TrackerProcess:
         return self._p is not None and self._p.poll() is None
 
     def infer(self, frame: np.ndarray, timeout_s: float = INFER_TIMEOUT_S):
-        """(detections, worker milliseconds) for one frame. Raises
-        TrackerError when the worker has gone or does not answer in time."""
+        """(detections, worker milliseconds) for one frame. A detection is
+        [x, y, confidence], and a pose model adds its keypoints as a fourth
+        item: per node of ``info["nodes"]``, [x, y, confidence] or None.
+        Raises TrackerError when the worker has gone or does not answer in
+        time."""
         dest, p = self._frame, self._p
         if dest is None or p is None:
             raise TrackerError("the tracker has been closed")
@@ -430,6 +478,14 @@ class RecordingLog:
     #: The first MAX_ERRORS tracker failures, and how many there were.
     errors: list = field(default_factory=list)
     error_count: int = 0
+    #: The same for the zones' pose rules.
+    rule_errors: list = field(default_factory=list)
+    rule_error_count: int = 0
+    #: A pose model's nodes, and per detection that has keypoints:
+    #: (its row in ``rows``, its place in that row's detections, an array
+    #: of x, y, confidence per node, NaN where the node was not found).
+    nodes: list = field(default_factory=list)
+    poses: list = field(default_factory=list)
     #: (perf_counter of the grab, block ID) of the newest tracked frame of
     #: any camera, which places a send on the trigger count.
     ref: tuple | None = None
@@ -450,6 +506,13 @@ class RecordingLog:
         self.error_count += 1
         if len(self.errors) < MAX_ERRORS:
             self.errors.append(why)
+
+    def rule_error(self, why: str, n: int = 1) -> None:
+        """Count `n` failed calls of a pose rule, keeping the first
+        MAX_ERRORS reasons."""
+        self.rule_error_count += n
+        if len(self.rule_errors) < MAX_ERRORS:
+            self.rule_errors.append(why)
 
     def event(self, zone: str, t: float, state: bool, reason: str) -> None:
         bid = self.bid_at(t)
@@ -473,14 +536,23 @@ class RecordingLog:
 
 def write_recording(recording_dir, log: RecordingLog, spec,
                     tracker_info: dict) -> list:
-    """Write closed_loop.csv and closed_loop.json into a recording folder.
-    Returns the WARNINGS.txt lines this recording earned."""
+    """Write closed_loop.csv and closed_loop.json into a recording folder,
+    and closed_loop_poses.npz when the model gave keypoints. Returns the
+    WARNINGS.txt lines this recording earned."""
     recording_dir = Path(recording_dir)
     with open(recording_dir / CLOSED_LOOP_CSV, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["t_s", "camera", "blockid", "found", "kept", "in_zones",
                     "zones_on", "sent", "tracker_ms", "detections"])
         w.writerows(log.rows)
+    if log.poses:
+        kp = np.stack([p[2] for p in log.poses]).astype(np.float32)
+        np.savez_compressed(
+            recording_dir / CLOSED_LOOP_POSES,
+            nodes=np.array(log.nodes, dtype=str),
+            row=np.array([p[0] for p in log.poses], np.int32),
+            animal=np.array([p[1] for p in log.poses], np.int16),
+            xy=kp[:, :, :2], confidence=kp[:, :, 2])
     n = len(log.rows)
     per_cam: dict = {}
     for r in log.rows:
@@ -502,12 +574,16 @@ def write_recording(recording_dir, log: RecordingLog, spec,
     record = {
         "settings": spec.to_dict(), "tracker": tracker_info,
         "zones": {k: z.to_dict() for k, z in sorted(log.zones.items())},
+        "pose_rules": {k: z.rule for k, z in sorted(log.zones.items())},
+        "nodes": log.nodes, "poses_kept": len(log.poses),
         "frame_rate": log.fps, "tracked_frames": n,
         "tracked_rate_hz": rates, "frames_without_mouse": empty_by_cam,
         "zone_on_s": on_s, "zone_bytes_sent": log.sent,
         "zone_bytes_not_sent": log.refused, "watchdog_lapses": log.lapses,
         "tracker_errors": log.error_count,
-        "tracker_error_reasons": log.errors, "events": log.events,
+        "tracker_error_reasons": log.errors,
+        "pose_rule_errors": log.rule_error_count,
+        "pose_rule_error_reasons": log.rule_errors, "events": log.events,
     }
     (recording_dir / CLOSED_LOOP_NAME).write_text(
         json.dumps(record, indent=2), encoding="utf-8")
@@ -520,6 +596,10 @@ def write_recording(recording_dir, log: RecordingLog, spec,
         warn.append(f"closed loop: the tracker failed {log.error_count} "
                     f"time(s), first: {log.errors[0]}. The zones were off "
                     f"while it failed.")
+    if log.rule_error_count:
+        warn.append(f"closed loop: a pose rule failed {log.rule_error_count} "
+                    f"time(s), first: {log.rule_errors[0]}. The animal it "
+                    f"failed on did not count for the zone each time.")
     if log.refused:
         warn.append(f"closed loop: {log.refused} zone update(s) did not reach "
                     f"the board (the log says why).")
@@ -559,6 +639,13 @@ class ClosedLoop(threading.Thread):
         self._lock = threading.Lock()
         self._zones: dict = {}
         self._logic: dict = {}
+        #: The pose rules there are, why the profile's rule file could not
+        #: be read (or None), and per zone the rule it follows (None: a
+        #: rule nobody defines, which counts no animal).
+        self._rules, self._rules_error = pose_rules.available(
+            getattr(spec, "pose_rules", None))
+        self._rule_of: dict = {}
+        self._rule_said: dict = {}
         self._watched: set = set()
         self._tapped: set = set()
         self._controller = None
@@ -576,9 +663,13 @@ class ClosedLoop(threading.Thread):
 
     # -------------------------------------------------------- window side
     def set_zones(self, zones: dict | None) -> None:
-        """The zones to decide, by name. A zone the recording sends cannot
+        """The zones to decide, by name, each with its pose rule. The rule
+        file is read again if it changed. A zone the recording sends cannot
         change until it ends (the editor locks itself while armed)."""
+        rules, error = pose_rules.available(
+            getattr(self.spec, "pose_rules", None))
         with self._lock:
+            self._rules, self._rules_error = rules, error
             self._zones = dict(zones or {})
             for name in list(self._logic):
                 if name not in self._zones:
@@ -587,7 +678,41 @@ class ClosedLoop(threading.Thread):
                 self._logic.setdefault(name, ZoneLogic(
                     self.spec.min_confidence, self.spec.enter_updates,
                     self.spec.leave_updates))
+            self._rule_of = {n: rules.get(z.rule)
+                             for n, z in self._zones.items()}
         self._retap()
+
+    def rules(self) -> tuple:
+        """(pose rules by name, why the rule file could not be read or
+        None), as the zones were last set."""
+        with self._lock:
+            return dict(self._rules), self._rules_error
+
+    def rule_problems(self, names=None) -> dict:
+        """Per zone (of `names`, or all), why its pose rule cannot count an
+        animal: a rule nobody defines, or one that reads keypoints the
+        tracker's model does not give. Keypoints are checked once the
+        tracker is running."""
+        with self._lock:
+            zones = {n: z for n, z in self._zones.items()
+                     if names is None or n in names}
+            rule_of, error = dict(self._rule_of), self._rules_error
+        nodes = self._proc.info.get("nodes") or []
+        out = {}
+        for n, z in sorted(zones.items()):
+            rule = rule_of.get(n)
+            if rule is None:
+                out[n] = (f"zone {n} follows the pose rule {z.rule!r}, which "
+                          + (f"is not defined: {error}" if error else
+                             "no rule file defines"))
+                continue
+            missing = pose_rules.missing_nodes(rule, nodes)
+            if missing and self.ready:
+                out[n] = (f"zone {n}'s pose rule {rule.name!r} reads "
+                          f"{', '.join(missing)}, and the tracker's model "
+                          + ("gives no keypoints" if not nodes else
+                             "has no such node"))
+        return out
 
     def watch(self, cam_indices) -> None:
         """Also track these cameras (rig-wide, 0-based), for the editor."""
@@ -628,10 +753,13 @@ class ClosedLoop(threading.Thread):
         min_confidence, ``found``, ``ms``, ``bid``, ``hz``), and per zone its
         state (``zones``)."""
         with self._lock:
-            return {"status": self._status, "error": self._error,
+            snap = {"status": self._status, "error": self._error,
                     "armed": self._controller is not None,
                     "cameras": {k: dict(v) for k, v in self._cams.items()},
-                    "zones": {n: lg.state for n, lg in self._logic.items()}}
+                    "zones": {n: lg.state for n, lg in self._logic.items()},
+                    "rules_error": self._rules_error}
+        snap["rule_problems"] = self.rule_problems()
+        return snap
 
     def begin_recording(self, controller, fps: float, zones) -> None:
         """Arm the sending of `zones` (names) to ``controller``, whose
@@ -762,14 +890,24 @@ class ClosedLoop(threading.Thread):
             print("[closed-loop] tracking again", flush=True)
             self._untracked = None
         now = time.perf_counter()
+        nodes = self._proc.info.get("nodes")
         kept = [d for d in dets if d[2] >= self.spec.min_confidence]
+        animals = [animal_from_detection(d, nodes) for d in kept]
+        failed = []
         with self._lock:
-            in_zones, states = [], {}
+            in_zones, states, counts = [], {}, {}
             for zn, z in self._zones.items():
                 if z.cam_index != cam:
                     continue
-                inside, state = self._logic[zn].update(z, kept)
+                lg = self._logic[zn]
+                before = lg.rule_errors
+                inside, state = lg.update(z, animals,
+                                          self._rule_of.get(zn) or _NO_RULE)
+                if lg.rule_errors != before:
+                    failed.append((zn, lg.rule_error,
+                                   lg.rule_errors - before))
                 states[zn] = state
+                counts[zn] = inside
                 if any(inside):
                     in_zones.append(zn)
             self._last_update[cam] = now
@@ -777,21 +915,36 @@ class ClosedLoop(threading.Thread):
             self._times[cam] = times + [now]
             self._cams[name] = {"t": now, "dets": kept, "found": len(dets),
                                 "ms": ms, "bid": bid,
-                                "hz": len(times) / 2.0}
+                                "hz": len(times) / 2.0, "counts": counts}
             log = self._log
             if log is not None and bid is not None:
                 log.ref = (t_grab, bid)
             sent = all(self._send_locked(zn, st, "tracked")
                        for zn, st in sorted(states.items())
                        if zn in self._send_zones) if log is not None else False
+        for zn, why, n in failed:
+            # Logged when a zone's reason changes, never per frame.
+            if self._rule_said.get(zn) != why:
+                print(f"[closed-loop] zone {zn}: {why}", flush=True)
+                self._rule_said[zn] = why
+            if log is not None:
+                log.rule_error(f"zone {zn}: {why}", n)
         if log is not None:
+            row = len(log.rows)
             log.rows.append([
                 round(t_grab - log.t0, 4), name,
                 "" if bid is None else int(bid), len(dets), len(kept),
                 " ".join(sorted(in_zones)),
                 " ".join(f"{zn}:{int(st)}" for zn, st in sorted(states.items())),
                 int(sent), round(ms, 2),
-                ";".join(f"{x:.1f}:{y:.1f}:{c:.3f}" for x, y, c in dets)])
+                ";".join(f"{d[0]:.1f}:{d[1]:.1f}:{d[2]:.3f}" for d in dets)])
+            if nodes:
+                log.nodes = list(nodes)
+                for i, d in enumerate(dets):
+                    if len(d) > 3 and d[3]:
+                        log.poses.append((row, i, np.array(
+                            [k if k is not None else (np.nan,) * 3
+                             for k in d[3]], np.float32)))
 
     def _keep_alive(self) -> None:
         """Between frames: resend each armed zone's state once RESEND_S has

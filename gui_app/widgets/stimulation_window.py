@@ -1454,7 +1454,8 @@ class StimulationWindow(QDialog):
         return ZoneEditor(self._zones, w, h, host.n_cameras(), host.frames,
                           get_tracking=host.tracking, watch=host.watch,
                           current=current, choose=choose,
-                          locked=host.locked(), parent=self)
+                          locked=host.locked(),
+                          get_rules=getattr(host, "rules", None), parent=self)
 
     def _choose_zone(self, current: str | None) -> str | None:
         """Open the zone editor to pick (or draw) a block's zone. Returns its
