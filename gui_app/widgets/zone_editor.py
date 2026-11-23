@@ -1056,14 +1056,14 @@ class ZoneEditor(QDialog):
                 else "Tracker running")
         elif status == "error":
             self.status.setText(f"Tracker error: {track.get('error')}")
-        problem = (track.get("rule_problems") or {}).get(self.chosen())
-        if problem:
-            self.status.setText(self.status.text() + f"  ·  {problem}")
         elif status == "starting":
             self.status.setText("Starting the tracker…")
         else:
             self.status.setText("The tracker is not running: the zones can "
                                 "be drawn, and mice are not marked.")
+        problem = (track.get("rule_problems") or {}).get(self.chosen())
+        if problem:
+            self.status.setText(self.status.text() + f"  ·  {problem}")
         if self._locked:
             self.status.setText("A recording is sending these zones: they "
                                 "cannot change until it ends.  "
