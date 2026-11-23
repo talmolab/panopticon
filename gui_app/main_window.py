@@ -39,6 +39,7 @@ from gui_app.coverage_worker import CoverageWorker
 from gui_app import charuco
 from gui_app import collect
 from gui_app.focus_worker import FocusEngine
+from gui_app import pose_rules
 from gui_app import rig_setup
 from gui_app import settings
 from gui_app import stim_compiler
@@ -200,6 +201,12 @@ class _ZoneHost:
     def locked(self) -> bool:
         loop = self._win._closed_loop
         return bool(loop is not None and loop.snapshot().get("armed"))
+
+    def rules(self) -> tuple:
+        """(pose rules by name, why the profile's rule file could not be
+        read or None): the built-in rules and closed_loop.pose_rules'."""
+        spec = getattr(self._win._profile, "closed_loop", None)
+        return pose_rules.available(getattr(spec, "pose_rules", None))
 
     def zones_changed(self, zones: dict) -> None:
         self._win._on_zones_changed(zones)
@@ -2090,6 +2097,18 @@ class MainWindow(QMainWindow):
                     + (f"not running ({why})" if why else "still starting")
                     + ".\n\nOpen Stimulation, then Zones, to see the "
                     "tracker's state, and press Record again once it tracks.")
+        # The rule file is read again here if it changed since the zones
+        # were set, so the check is against the rules the recording runs.
+        loop.set_zones(self._zones)
+        problems = loop.rule_problems(names)
+        if problems:
+            return ("A zone's pose rule cannot run",
+                    "\n".join(f"{p[0].upper()}{p[1:]}."
+                               for p in problems.values())
+                    + "\n\nSuch a zone would never turn on, so its blocks "
+                    "would never pulse. Open Stimulation, then Zones, and "
+                    "pick another rule under Counts when, or fix the file "
+                    "the profile's closed_loop.pose_rules names.")
         return None
 
     def _external_stim_refusal(self, acq_type: str):

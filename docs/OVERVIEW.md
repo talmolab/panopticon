@@ -604,7 +604,10 @@ tools: **Select** to move a shape, resize it by its handles or move a polygon's
 corner, then **Polygon**, **Rectangle** and **Ellipse** to draw, and **Copy**,
 **Paste** and **Delete**. Another zone's shapes on the same camera are dimmed, and a
 click on one with **Select** switches to that zone. The mice the tracker finds are
-marked with lime circles, and **Cameras** goes back to every camera.
+marked with lime circles, with their keypoints as dots when the model is a pose
+model, and **Cameras** goes back to every camera. **Counts when**, under the zone
+list, picks the zone's [pose rule](CLOSED_LOOP.md#6-pose-rules): which mice count
+for it. A mouse that counts gets a second ring in the zone's colour.
 
 ![cam5's page in the zone editor, with zone A selected and zone B dimmed](images/zone_editor_draw.png)
 

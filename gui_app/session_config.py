@@ -288,10 +288,11 @@ class ClosedLoopSpec:
     becomes the state of the zones that zone blocks follow. The zones, and
     the cameras they are drawn on, belong to the paradigm.
 
-    ``model`` and ``python`` are resolved against the repository root like
-    every profile path. ``python`` None runs the tracker in Panopticon's own
-    interpreter, which has no ONNX runtime, so an onnx tracker names the
-    interpreter of an environment that has one.
+    ``model``, ``python``, ``engine_cache`` and ``pose_rules`` are resolved
+    against the repository root like every profile path. ``python`` None
+    runs the tracker in Panopticon's own interpreter, which has no ONNX
+    runtime, so an onnx tracker names the interpreter of an environment that
+    has one.
     """
     tracker: str = "onnx"
     model: str | None = None
@@ -319,6 +320,9 @@ class ClosedLoopSpec:
     runtime: str = "cuda"
     precision: str = "fp32"
     engine_cache: str | None = None
+    #: A Python file of pose rules (gui_app/pose_rules.py), offered in the
+    #: zone editor beside the built-in ones. None: the built-in rules only.
+    pose_rules: str | None = None
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)
@@ -358,7 +362,9 @@ def parse_closed_loop_spec(raw) -> ClosedLoopSpec | None:
                                d.get("precision", "fp32"),
                                CLOSED_LOOP_PRECISIONS),
         engine_cache=_spec_scalar("closed_loop.engine_cache", str,
-                                  d.get("engine_cache"), True))
+                                  d.get("engine_cache"), True),
+        pose_rules=_spec_scalar("closed_loop.pose_rules", str,
+                                d.get("pose_rules"), True))
     if not (math.isfinite(spec.rate_hz) and spec.rate_hz > 0):
         raise ValueError(f"closed_loop.rate_hz {spec.rate_hz:g} must be a "
                          f"positive number of tracked frames per second")
@@ -1053,7 +1059,9 @@ class RigProfile:
                 model=_resolve_path(loop.model) if loop.model else loop.model,
                 python=_resolve_path(loop.python) if loop.python else loop.python,
                 engine_cache=(_resolve_path(loop.engine_cache)
-                              if loop.engine_cache else loop.engine_cache))
+                              if loop.engine_cache else loop.engine_cache),
+                pose_rules=(_resolve_path(loop.pose_rules)
+                            if loop.pose_rules else loop.pose_rules))
         if "metadata_defaults" in kwargs:
             merged = _default_metadata()
             merged.update(kwargs["metadata_defaults"])

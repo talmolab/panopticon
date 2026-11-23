@@ -1451,10 +1451,46 @@ Dead ends, do not retry:
 
 ---
 
-## 22. Standing dead ends (index)
+## 22. Live poses and pose rules (23 November 2026)
+
+- 2026-11-20: What a live pose costs (no code change). gnu trained a
+  25-node centered-instance model on the same labels as the body-centre
+  centroid model, with 384-pixel crops, and sleap-nn 0.3.5 exported the two
+  together. On the rig's idle RTX 5080, one frame per call, TensorRT fp16
+  took 3.2 ms a frame, against 1.5 ms for the centroid model alone. CUDA
+  took 16.8 ms. The centered-instance model on its own took 0.7 ms for one
+  crop and 1.9 ms for six. On 40 frames with one mouse each, fp16 found the
+  same mice as CUDA fp32, with keypoints a median 0 px and at most 4 px
+  apart. The pair's TensorRT fp32 engine built, then stopped at its first
+  frame with CUDA error 716, a misaligned address.
+- 2026-11-23: Live poses and pose rules (`92c1146`). The tracker worker
+  reads a top-down export, and each detection carries its keypoints, named
+  from the export's metadata. A zone's pose rule decides which animals
+  count: the body centre in the zone by default, the nose in the zone, or a
+  rule from the file the profile names. The 3dpose profile runs the pose
+  model in fp16. Its centroids match the centroid model's, identical on CUDA
+  and within 2 px in fp16, so zones on the default rule decide as before.
+  The rig's rule file, `profiles/3dpose_pose_rules.py`, lists the nodes and
+  holds no rule yet: the poses that should drive a pin are still to be
+  chosen.
+- 2026-11-23: The pose model in the window on the rig, with the trigger
+  board untouched (`1fb18bd`). The tracker started in 0.9 s from its cached
+  engine, and five cameras at 10 Hz took 4.0 to 4.7 ms a frame (median) in
+  the preview. The same run found the zone editor's status line reading
+  "not running" while the tracker ran, which `1fb18bd` fixes. The arena was
+  empty, and cam1, cam2 and cam4 each took a dark screw head or knob on
+  equipment for a mouse in every frame, at confidences of 0.37 to 0.71.
+  Those are the centroid model's detections too, so they predate the pose
+  model. A zone drawn over one of them would turn on with no mouse there.
+
+---
+
+## 23. Standing dead ends (index)
 
 Everything already tried or ruled out, so nobody spends a rig day on it again:
 
+- TensorRT fp32 for the rig's top-down pose model on the RTX 5080 (its first
+  frame stops with CUDA error 716, section 22). It runs in fp16.
 - One tracker call for all the zone cameras, or a CUDA graph for it (no gain
   for the centroid model at full frame, section 21).
 - Bigger `kick_max_lag` (1000 starved capture, 24% loss).

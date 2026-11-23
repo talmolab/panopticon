@@ -434,7 +434,7 @@ A recording with blocks on the canvas also writes these beside the videos:
 
 ### Closed-loop stimulation
 
-A closed loop makes a block pulse only while a mouse is in a zone you draw, which is how you run real-time place preference. A zone is a set of shapes on one camera, named by a letter (A, B and on), and every block ticked **In zone** follows one zone: while the tracker finds a mouse in that zone, the block runs its pulses, and the rest of the time its pin stays low. Any mouse counts, so with cagemates in the arena, a cagemate in the zone turns it on too.
+A closed loop makes a block pulse only while a mouse is in a zone you draw, which is how you run real-time place preference. A zone is a set of shapes on one camera, named by a letter (A, B and on), and every block ticked **In zone** follows one zone: while the tracker finds a mouse in that zone, the block runs its pulses, and the rest of the time its pin stays low. Any mouse counts, so with cagemates in the arena, a cagemate in the zone turns it on too. By default a mouse is in the zone while its body centre is. With a SLEAP pose model, a zone can wait for a pose instead ([Pose rules](CLOSED_LOOP.md#6-pose-rules)).
 
 One laser needs one zone, however many shapes make it up: a mouse in any of its shapes turns it on. A second zone is for a second block that should follow a different area, such as a second laser for the other side of the arena. Two zones can share a camera.
 
@@ -446,7 +446,7 @@ Your profile needs a [`closed_loop`](CONFIGURATION.md#closed_loop) block, and th
 
 2. Click the camera you'll draw on. The one above the arena is the safe choice: in a side view, a zone on the floor doesn't line up with a point on the mouse's back. The camera opens large, and the new zone gets the next free letter.
 3. Draw the zone with **Rectangle**, **Ellipse** or **Polygon**. Drag from corner to corner for a rectangle or an ellipse, and hold <kbd>Shift</kbd> for a square or a circle. For a polygon, click each corner and double-click (or press <kbd>Enter</kbd>) to close it. A right click takes back a corner. Any number of shapes can make up the zone.
-4. Switch to **Select** to adjust: click a shape, drag it to move it, and drag a handle to resize it, or a polygon's corner to move that corner. <kbd>Ctrl</kbd>+<kbd>C</kbd> and <kbd>Ctrl</kbd>+<kbd>V</kbd> copy and paste shapes, and <kbd>Delete</kbd> removes them. Each zone has its own colour, and the mice the tracker finds are marked with lime circles. Watch them for a minute: every mouse should carry one, and nothing else should. If not, see [`min_confidence`](CONFIGURATION.md#closed_loopmin_confidence).
+4. Switch to **Select** to adjust: click a shape, drag it to move it, and drag a handle to resize it, or a polygon's corner to move that corner. <kbd>Ctrl</kbd>+<kbd>C</kbd> and <kbd>Ctrl</kbd>+<kbd>V</kbd> copy and paste shapes, and <kbd>Delete</kbd> removes them. Each zone has its own colour, and the mice the tracker finds are marked with lime circles. Watch them for a minute: every mouse should carry one, and nothing else should. If not, see [`min_confidence`](CONFIGURATION.md#closed_loopmin_confidence). With a pose model, each mouse carries its keypoints as small lime dots too, and **Counts when**, under the zone list, picks the zone's [pose rule](CLOSED_LOOP.md#6-pose-rules). Leave it at **Body centre in zone** for place preference.
 
     ![cam5's page in the zone editor, with zone A selected and zone B dimmed](images/zone_editor_draw.png)
 
@@ -470,7 +470,8 @@ With the defaults the tracker looks at 10 frames a second of every camera a zone
 A closed-loop recording also writes these beside the videos:
 
 - `closed_loop.csv`: one row per tracked frame of each camera, with its time, camera and block ID, the mice found and kept, the zones a mouse was in, each zone's state, whether it went to the board, the tracker's time, and every detection as `x:y:confidence`. Every detection the model returns is there, whatever its confidence, so a recording can be scored again at another threshold. A model exported by sleap-nn 0.3.5 returns only peaks above its own threshold, 0.2 by default.
-- `closed_loop.json`: the settings, the tracker, the zones as drawn, and `events`, each change of a zone with the block ID it applied from.
+- `closed_loop.json`: the settings, the tracker, the zones as drawn with each zone's pose rule, and `events`, each change of a zone with the block ID it applied from.
+- `closed_loop_poses.npz`, with a pose model only: every detection's keypoints, keyed by its row in `closed_loop.csv`, so a [pose rule can be tried on the recording](CLOSED_LOOP.md#try-a-rule-on-a-recording-first).
 
 `stim_trace.csv` gains a `zone_<letter>_in` column per zone from those events, and a zone block's pulses appear there only while its zone reads 1. The window can't know the exact trigger at which the board heard each update, so the column can be a trigger or two off. As for any paradigm, a light that follows the stimulation pin, where a camera can see it, is the evidence of what was delivered.
 
@@ -508,6 +509,7 @@ The model is a SLEAP centroid model trained on the cameras' frames as they are, 
 | `The tracker is not ready` | A block is ticked **In zone**, and the tracker is starting or has stopped. In the editor, **Zones** shows its state. If it shows an error, see [Set up the tracker](#set-up-the-tracker) |
 | `Draw the zone first` | A block follows a zone with no shapes. Double-click the block to draw its zone |
 | `A zone's camera is not open` | A zone is drawn on a camera this profile hasn't opened |
+| `A zone's pose rule cannot run` | A zone's rule under **Counts when** isn't defined by any rule file, or reads a keypoint the model doesn't give, such as `Nose in zone` with a centroid model. Pick another rule, or fix the file [`pose_rules`](CONFIGURATION.md#closed_looppose_rules) names |
 
 The last two stop **Calibrate** as well. If an upload fails, [Stimulation](TROUBLESHOOTING.md#stimulation) explains its messages.
 
@@ -749,7 +751,7 @@ In the acquisition folder, `calibration/` or `<mouse1>_<mouse2>_recording/`:
 | `calibration_report.json`, `reprojection_error_histogram.png` | The solve's figures, for the window, and its pairwise plot. Calibration only |
 | `codet_frames.json` | The triggers at which two or more cameras saw the board, which lets the solve decode only those frames. Calibration only |
 | `stim_paradigm.json`, `stim_paradigm.ino`, `stim_trace.csv` | The paradigm, its sketch and the modelled stimulus per trigger ([After a stimulated recording](#after-a-stimulated-recording)) |
-| `closed_loop.csv`, `closed_loop.json` | The tracked cameras' mice per tracked frame, the zones and their changes ([Closed-loop stimulation](#closed-loop-stimulation)). Recording only, with a block ticked **In zone** |
+| `closed_loop.csv`, `closed_loop.json`, `closed_loop_poses.npz` | The tracked cameras' mice per tracked frame, the zones and their changes, and with a pose model the mice's keypoints ([Closed-loop stimulation](#closed-loop-stimulation)). Recording only, with a block ticked **In zone** |
 | `<folder>/`, such as `usv/` | What a [collected folder](CONFIGURATION.md#collect_dirs) gained during the recording, under that folder's name ([Devices that follow the recording](#devices-that-follow-the-recording)). Recording only |
 | `aligned/alignment.npz`, `aligned/alignment.json` | The alignment index, written whenever an alignment runs ([below](#aligned)) |
 
