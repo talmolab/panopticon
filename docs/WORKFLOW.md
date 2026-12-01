@@ -436,7 +436,7 @@ A recording with blocks on the canvas also writes these beside the videos:
 
 A closed loop makes a block pulse only while a mouse is in a zone you draw, which is how you run real-time place preference. A zone is a set of shapes on one camera, named by a letter (A, B and on), and every block ticked **In zone** follows one zone: while the tracker finds a mouse in that zone, the block runs its pulses, and the rest of the time its pin stays low. Any mouse counts, so with cagemates in the arena, a cagemate in the zone turns it on too. By default a mouse is in the zone while its body centre is. With a SLEAP pose model, a zone can wait for a pose instead ([Pose rules](CLOSED_LOOP.md#6-pose-rules)).
 
-One laser needs one zone, however many shapes make it up: a mouse in any of its shapes turns it on. A second zone is for a second block that should follow a different area, such as a second laser for the other side of the arena. Two zones can share a camera.
+One laser needs one zone, however many shapes make it up: a mouse in any of its shapes turns it on. A second zone is for a second block that should follow a different area, such as a second laser for the other side of the arena. Two zones can share a camera. To give one laser different settings in different areas, put a block for each area's zone on the laser's pin, each in a chain of its own. The pin then follows the zone the mouse entered last ([How it behaves](CLOSED_LOOP.md#5-how-it-behaves)).
 
 Your profile needs a [`closed_loop`](CONFIGURATION.md#closed_loop) block, and the model needs a Python environment of its own ([Set up the tracker](#set-up-the-tracker)). Then, in the stimulation editor:
 

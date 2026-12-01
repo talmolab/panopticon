@@ -3780,13 +3780,14 @@ class MainWindow(QMainWindow):
             self._stop_stim_progress()
             return
         t = self._recorded_seconds()
-        zones = None
+        zones = entered = None
         if self._closed_loop is not None:
             snap = self._closed_loop.snapshot()
             if snap.get("armed") and snap.get("status") == "running":
                 zones = dict(snap.get("zones") or {})
+                entered = dict(snap.get("entered") or {})
         try:
-            self._sidebar.update_stim_progress(t, zones)
+            self._sidebar.update_stim_progress(t, zones, entered)
         except Exception as e:
             print(f"[stim] progress display failed: {e}", flush=True)
             self._stop_stim_progress()

@@ -544,7 +544,9 @@ Some pins are off limits, like the camera trigger pins, and **Apply**, **Test**,
 **Calibrate** and **Record** all refuse a paradigm that uses one.
 [Pins](WORKFLOW.md#pins) lists them. Two chains can't
 drive the same pin, but one chain can use a pin in several blocks, since its blocks
-take turns.
+take turns. The exception is zone blocks: chains whose blocks on a pin each follow
+a zone of their own can share it, and the pin follows the zone the animal entered
+last ([Closed-loop stimulation](CLOSED_LOOP.md#5-how-it-behaves)).
 
 #### 4. Freq (Hz)
 

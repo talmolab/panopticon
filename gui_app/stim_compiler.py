@@ -248,19 +248,46 @@ def end_time_s(blocks: list[dict], edges: list[dict]) -> float | None:
     return best
 
 
-def pin_conflicts(blocks: list[dict], edges: list[dict]) -> list[int]:
-    """Pins driven by more than one chain.
-
-    Chains run concurrently, so two of them on the same pin fight over the
-    output — one drives it HIGH while the other drives it LOW and the waveform
-    is neither. Reusing a pin *within* a chain is fine: those blocks run in
-    sequence.
-    """
+def shared_pins(blocks: list[dict], edges: list[dict]) -> list[int]:
+    """Pins that blocks of more than one chain drive."""
     owners: dict[int, set[int]] = {}
     for i, (chain, _loop_to) in enumerate(_extract_chains(blocks, edges)):
         for pin in {int(b["pin"]) for b in chain}:
             owners.setdefault(pin, set()).add(i)
     return sorted(p for p, chain_ids in owners.items() if len(chain_ids) > 1)
+
+
+def pin_conflicts(blocks: list[dict], edges: list[dict]) -> list[int]:
+    """Pins driven by more than one chain in a way the sketch cannot share.
+
+    Chains run concurrently, so two of them on the same pin fight over the
+    output — one drives it HIGH while the other drives it LOW and the waveform
+    is neither. Reusing a pin *within* a chain is fine: those blocks run in
+    sequence.
+
+    Zone blocks are the exception. Chains may share a pin when every block
+    of theirs that drives it follows a zone, and no zone is followed on it
+    by blocks of two chains. The sketch then gives the pin to one zone at a
+    time: of the zones on it that hold an animal, the one entered last
+    (compile_ino()). A block that holds the pin LOW (0 Hz or a 0 ms pulse)
+    never drives it, so a pause may sit on a shared pin too.
+    """
+    chains = _extract_chains(blocks, edges)
+    out = []
+    for pin in shared_pins(blocks, edges):
+        followers: dict[str, set[int]] = {}
+        plain = False
+        for i, (chain, _loop_to) in enumerate(chains):
+            for b in chain:
+                if int(b["pin"]) != pin:
+                    continue
+                if is_zone_block(b):
+                    followers.setdefault(zone_of(b), set()).add(i)
+                elif drive_mode(b["freq"], b["pw"])[0] != "low":
+                    plain = True
+        if plain or any(len(c) > 1 for c in followers.values()):
+            out.append(pin)
+    return out
 
 
 def describe(blocks: list[dict], edges: list[dict]) -> list[dict]:
@@ -641,17 +668,67 @@ def zone_byte(name: str, in_zone: bool) -> bytes:
     return (name.upper() if in_zone else name.lower()).encode("ascii")
 
 
-def _zone_snippets(n_zones: int) -> dict[str, str]:
+def _zone_snippets(n_zones: int, shared: dict | None = None) -> dict[str, str]:
     """The sketch text zone blocks add, by the place it goes in compile_ino().
 
     ``n_zones`` is one more than the highest zone index a block uses, 0 for
     none. Every entry is empty without zone blocks, which keeps such a sketch
     identical to one compiled before zone blocks existed, so no board is
     reflashed for them.
+
+    ``shared`` maps each pin that zone blocks of several chains share
+    (pin_conflicts() allows nothing else to) to the longest period, in
+    microseconds, of the blocks on it. The sketch then numbers each zone's
+    entries, and a zone block drives a shared pin only while its zone is,
+    of the zones on that pin that hold an animal, the one entered last. It
+    keeps each shared pin's last rise and the chain that raised it
+    (raisePin()), which a hand-over waits on. Without a shared pin the text
+    is what it was before pins could be shared, byte for byte.
     """
     if not n_zones:
         return {"field": "", "block": "", "update": "", "drain": "",
-                "guard": "", "drop": ""}
+                "guard": "", "drop": "", "init": "", "clamp": ""}
+    shared = dict(sorted((shared or {}).items()))
+    entered = ""
+    if shared:
+        pins = ", ".join(str(p) for p in shared)
+        holds = ", ".join(f"{max(1, h)}UL" for h in shared.values())
+        entered = (
+            "\n"
+            "// Zones whose blocks share a pin: when each zone was last entered, as a\n"
+            "// count of entries. A shared pin follows the zone entered last of those\n"
+            "// that hold an animal.\n"
+            "uint32_t ZONE_ENTRIES = 0;\n"
+            "uint32_t ZONE_ENTERED[N_ZONES];\n"
+            "\n"
+            "// Pins that blocks of several chains share: when each last rose, and the\n"
+            "// chain that raised it. A rise is kept no older than the longest period\n"
+            "// of the pin's blocks, so micros() wrapping cannot make an old rise look\n"
+            "// recent.\n"
+            f"const uint8_t N_SHARED = {len(shared)};\n"
+            f"const uint8_t SHARED_PINS[N_SHARED] = {{{pins}}};\n"
+            f"const uint32_t SHARED_HOLD_US[N_SHARED] = {{{holds}}};\n"
+            "uint32_t SHARED_ROSE_US[N_SHARED];\n"
+            "int SHARED_ROSE_BY[N_SHARED];\n"
+            "\n"
+            "int sharedSlot(uint8_t pin) {\n"
+            "  for (uint8_t k = 0; k < N_SHARED; k++) {\n"
+            "    if (SHARED_PINS[k] == pin) return k;\n"
+            "  }\n"
+            "  return -1;\n"
+            "}\n"
+            "\n"
+            "// Raises chain c's pin, and notes the rise when the pin is shared.\n"
+            "void raisePin(uint8_t pin, int c, uint32_t nowUs) {\n"
+            "  digitalWrite(pin, HIGH);\n"
+            "  int k = sharedSlot(pin);\n"
+            "  if (k >= 0) {\n"
+            "    SHARED_ROSE_US[k] = nowUs;\n"
+            "    SHARED_ROSE_BY[k] = c;\n"
+            "  }\n"
+            "}\n")
+    bump = ("      if (!(ZONE_BITS & (uint16_t)(1u << k))) ZONE_ENTERED[k] = ++ZONE_ENTRIES;\n"
+            if shared else "")
     block = (
         "\n"
         "// ===== CLOSED-LOOP ZONES =====\n"
@@ -665,6 +742,7 @@ def _zone_snippets(n_zones: int) -> dict[str, str]:
         f"const uint8_t N_ZONES = {n_zones};\n"
         "uint16_t ZONE_BITS = 0;\n"
         "uint32_t ZONE_SEEN_MS[N_ZONES];\n"
+        f"{entered}"
         "\n"
         "// Consumes one zone byte, 'A' to 'P' or 'a' to 'p', or returns false for any\n"
         "// other byte. A letter for a zone no block uses is consumed and ignored.\n"
@@ -678,6 +756,7 @@ def _zone_snippets(n_zones: int) -> dict[str, str]:
         "  uint8_t k = upper ? (uint8_t)(c - 'A') : (uint8_t)(c - 'a');\n"
         "  if (k < N_ZONES) {\n"
         "    if (upper) {\n"
+        f"{bump}"
         "      ZONE_BITS |= (uint16_t)(1u << k);\n"
         "      ZONE_SEEN_MS[k] = (uint32_t)millis();\n"
         "    } else {\n"
@@ -686,14 +765,44 @@ def _zone_snippets(n_zones: int) -> dict[str, str]:
         "  }\n"
         "  return true;\n"
         "}\n")
+    arbitrate = (
+        "    // On a pin that other chains' zone blocks share, a zone block yields\n"
+        "    // the pin, as if its zone were out, while another zone on the pin\n"
+        "    // that holds an animal was entered after its own. Taking the pin over,\n"
+        "    // it also waits, as if its zone were out, while another chain holds\n"
+        "    // the pin HIGH or raised it less than this block's period ago: a\n"
+        "    // hand-over never cuts a pulse short, and never pulses the pin faster\n"
+        "    // than the block that takes it over.\n"
+        "    bool yields = false;\n"
+        "    int k = (blk->zone && (ZONE_BITS & (1u << (blk->zone - 1))))\n"
+        "            ? sharedSlot(blk->pin) : -1;\n"
+        "    if (k >= 0) {\n"
+        "      if (SHARED_ROSE_BY[k] != c && nowUs - SHARED_ROSE_US[k] < blk->period_us) {\n"
+        "        yields = true;\n"
+        "      }\n"
+        "      for (int d = 0; d < NUM_CHAINS; d++) {\n"
+        "        if (d == c || CS[d].done) continue;\n"
+        "        StimBlock* o = &STIM_CHAINS[d].blocks[CS[d].idx];\n"
+        "        if (o->pin != blk->pin) continue;\n"
+        "        if (CS[d].pin_high) yields = true;\n"
+        "        if (o->zone && (ZONE_BITS & (1u << (o->zone - 1)))\n"
+        "            && ZONE_ENTERED[o->zone - 1] > ZONE_ENTERED[blk->zone - 1]) {\n"
+        "          yields = true;\n"
+        "        }\n"
+        "      }\n"
+        "    }\n") if shared else ""
+    head = ("    if (blk->zone && (yields || !(ZONE_BITS & (1u << (blk->zone - 1))))) {\n"
+            if shared else
+            "    if (blk->zone && !(ZONE_BITS & (1u << (blk->zone - 1)))) {\n")
     update = (
+        f"{arbitrate}"
         "    // A zone block pulses only while a mouse is in its zone. Outside it, a\n"
         "    // pulse in flight still finishes, since a pulse is never cut short, and\n"
         "    // the pin then holds LOW. The anchor is kept at most one period old, so\n"
         "    // a mouse entering fires the next pulse at once when a full period has\n"
         "    // passed since the last one, and never sooner: re-entry cannot raise\n"
         "    // the pulse rate above the block's frequency.\n"
-        "    if (blk->zone && !(ZONE_BITS & (1u << (blk->zone - 1)))) {\n"
+        f"{head}"
         "      if (cs->pin_high && (blk->pw_us >= blk->period_us\n"
         "                           || nowUs - cs->rise_us >= blk->pw_us)) {\n"
         "        digitalWrite(blk->pin, LOW);\n"
@@ -728,6 +837,16 @@ def _zone_snippets(n_zones: int) -> dict[str, str]:
         "guard": " && !zoneByte()",
         # Every start and stop begins with every zone empty.
         "drop": "    ZONE_BITS = 0;\n",
+        # A start begins with no rise on any shared pin.
+        "init": ("  for (uint8_t k = 0; k < N_SHARED; k++) {\n"
+                 "    SHARED_ROSE_US[k] = nowUs - SHARED_HOLD_US[k];\n"
+                 "    SHARED_ROSE_BY[k] = -1;\n"
+                 "  }\n") if shared else "",
+        "clamp": ("  for (uint8_t k = 0; k < N_SHARED; k++) {\n"
+                  "    if (nowUs - SHARED_ROSE_US[k] > SHARED_HOLD_US[k]) {\n"
+                  "      SHARED_ROSE_US[k] = nowUs - SHARED_HOLD_US[k];\n"
+                  "    }\n"
+                  "  }\n") if shared else "",
     }
 
 
@@ -788,12 +907,34 @@ def compile_ino(blocks: list[dict], edges: list[dict],
         raise ValueError("stim graph cannot be compiled faithfully — "
                          + "; ".join(shape))
 
+    clash = pin_conflicts(blocks, edges)
+    if clash:
+        raise ValueError(
+            f"pin {', '.join(str(p) for p in clash)} is driven by more than "
+            f"one chain, and the sketch can share a pin only between zone "
+            f"blocks that follow different zones")
+
     chains = _extract_chains(blocks, edges)
     n = len(chains)
     used = [ZONE_NAMES.index(zone_of(b)) for chain, _ in chains for b in chain
             if is_zone_block(b)]
     has_zone = bool(used)
-    zone = _zone_snippets(max(used) + 1 if used else 0)
+    # The pins zone blocks share, each with the longest period on it. A pin
+    # that chains share through pauses alone is never raised, so it needs
+    # none of the sharing code.
+    shared: dict[int, int] = {}
+    for pin in shared_pins(blocks, edges):
+        on_pin = [b for chain, _ in chains for b in chain if int(b["pin"]) == pin]
+        if any(is_zone_block(b) for b in on_pin):
+            shared[pin] = max(block_timing(b)[0] for b in on_pin)
+    zone = _zone_snippets(max(used) + 1 if used else 0, shared)
+    # A pin shared between chains is written LOW at a block's end only by
+    # the chain holding it HIGH: an unconditional write there would cut
+    # short another chain's pulse in flight. A pin no other chain drives is
+    # LOW already whenever its chain does not hold it HIGH, so a sketch
+    # without a shared pin keeps the unconditional write, byte for byte.
+    advance_low = ("      if (cs->pin_high) digitalWrite(blk->pin, LOW);\n"
+                   if shared else "      digitalWrite(blk->pin, LOW);\n")
 
     chain_defs_parts: list[str] = []
     chain_refs: list[str] = []
@@ -961,14 +1102,14 @@ void initStim() {{
     CS[c].fresh = true;
     CS[c].done = false;
   }}
-  STIM_ACTIVE = true;
+{zone['init']}  STIM_ACTIVE = true;
 }}
 
 void updateStim() {{
   if (!STIM_ACTIVE || NUM_CHAINS == 0) return;
   uint32_t nowMs = (uint32_t)millis();
   uint32_t nowUs = (uint32_t)micros();
-  for (int c = 0; c < NUM_CHAINS; c++) {{
+{zone['clamp']}  for (int c = 0; c < NUM_CHAINS; c++) {{
     ChainState* cs = &CS[c];
     if (cs->done) continue;
     // Advance past every block whose duration has elapsed. The guard bounds a
@@ -977,8 +1118,7 @@ void updateStim() {{
     while (!cs->done && guard++ < 64) {{
       StimBlock* blk = &STIM_CHAINS[c].blocks[cs->idx];
       if (nowMs - cs->blk_start_ms < blk->dur_ms) break;
-      digitalWrite(blk->pin, LOW);
-      cs->pin_high = false;
+{advance_low}      cs->pin_high = false;
       cs->blk_start_ms += blk->dur_ms;   // drift-free: no rounding per block
       cs->idx++;
       if (cs->idx >= STIM_CHAINS[c].len) {{
@@ -1095,6 +1235,15 @@ void loop() {{
   }}
 }}
 """
+    if shared:
+        # Every rise updateStim() makes goes through raisePin(), so a shared
+        # pin's last rise is known whichever chain made it, finished or not.
+        raises = body.count("digitalWrite(blk->pin, HIGH);")
+        if raises != 3:
+            raise AssertionError(f"updateStim() raises a pin in {raises} "
+                                 f"places, 3 expected")
+        body = body.replace("digitalWrite(blk->pin, HIGH);",
+                            "raisePin(blk->pin, c, nowUs);")
     # The id is a digest of the sketch with the id itself blanked, so it names
     # the build deterministically and two paradigms never share one.
     return body.replace(_SKETCH_ID_TOKEN, _digest_id(body))

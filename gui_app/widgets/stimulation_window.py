@@ -1581,7 +1581,10 @@ class StimulationWindow(QDialog):
             return (f"Pin {pins} is driven by more than one chain.\n\nChains run "
                     f"at the same time, so they would fight over the output and "
                     f"the waveform would be neither one. Give each chain its own "
-                    f"pin, or put them in sequence as a single chain.")
+                    f"pin, or put them in sequence as a single chain.\n\nChains "
+                    f"can share a pin when every block that drives it follows a "
+                    f"zone, each zone on it in one chain only. The pin then "
+                    f"follows the zone the animal entered last.")
         followed = sorted({stim_compiler.zone_of(b) for b in blocks
                            if stim_compiler.is_zone_block(b)})
         if followed:
