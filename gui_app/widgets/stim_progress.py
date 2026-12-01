@@ -296,9 +296,13 @@ class StimProgressWidget(QWidget):
             self._mini.set_paradigm([], [], [])
         self.set_time(None)
 
-    def set_time(self, t: float | None, zones: dict | None = None):
+    def set_time(self, t: float | None, zones: dict | None = None,
+                 entered: dict | None = None):
         """``zones`` maps each zone's name to the closed loop's state for it,
-        None when unknown; a zone step's line says its zone's."""
+        None when unknown; a zone step's line says its zone's. ``entered``
+        gives each zone's place in the order the zones turned on, which
+        decides the zone block that holds a pin several chains share
+        (stim_trace.pin_owners)."""
         if t is None:
             self._title.setText("Expected stimulation · waiting for the "
                                 "first trigger")
@@ -306,6 +310,12 @@ class StimProgressWidget(QWidget):
             self._mini.set_state(set(), set())
             return
         progress = stim_trace.chain_progress(self._chains, t)
+        steps_now = [None if w["step"] is None else ch["steps"][w["step"]]
+                     for ch, w in zip(self._chains, progress)]
+        owners = stim_trace.pin_owners(
+            self._chains, steps_now,
+            {z: bool(v) for z, v in (zones or {}).items()}, entered or {})
+        shared = stim_trace.shared_pins(self._chains)
         now, lit, done, lines = set(), set(), set(), []
         for c, (chain, where) in enumerate(zip(self._chains, progress)):
             steps = chain["steps"]
@@ -317,11 +327,16 @@ class StimProgressWidget(QWidget):
                 lines.append(f"Pin {pin} · finished")
                 continue
             z = steps[i].get("zone")
+            pin = int(steps[i]["pin"])
+            # On a shared pin, the zone block that holds it, if another does.
+            other = (owners.get(pin) if z and pin in shared
+                     and owners.get(pin, c) != c else None)
             if i < len(ids):
                 now.add(ids[i])
                 # A zone block drives its pin only while a mouse is in its
-                # zone; unknown counts as not.
-                if not z or (zones or {}).get(z):
+                # zone, and a shared pin only while it holds the pin;
+                # unknown counts as not.
+                if not z or ((zones or {}).get(z) and other is None):
                     lit.add(ids[i])
             loops = " (loops)" if chain.get("loops") else ""
             zone_now = ""
@@ -330,6 +345,9 @@ class StimProgressWidget(QWidget):
                 zone_now = (f" · zone {z} unknown" if state is None else
                             f" · mouse in zone {z}" if state
                             else f" · zone {z} empty")
+                if state and other is not None:
+                    held_by = steps_now[other].get("zone")
+                    zone_now += f" · pin {pin} follows zone {held_by}"
             lines.append(f"Pin {steps[i]['pin']} · block {i + 1} of "
                          f"{len(steps)}{loops} · {step_text(steps[i])}"
                          f"{zone_now} · "

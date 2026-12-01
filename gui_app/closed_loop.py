@@ -639,6 +639,13 @@ class ClosedLoop(threading.Thread):
         self._lock = threading.Lock()
         self._zones: dict = {}
         self._logic: dict = {}
+        #: Per zone, its place in the order the board saw the zones entered,
+        #: larger for later: counted at each 'in' event a recording logs,
+        #: which is a byte that turns the zone on at the board. Zone blocks
+        #: that share a pin give it to the zone entered last
+        #: (stim_trace.pin_owners), as the board does.
+        self._entered: dict = {}
+        self._entries = 0
         #: The pose rules there are, why the profile's rule file could not
         #: be read (or None), and per zone the rule it follows (None: a
         #: rule nobody defines, which counts no animal).
@@ -751,12 +758,14 @@ class ClosedLoop(threading.Thread):
         """For the windows: status, error, whether a recording is sending,
         per camera its newest tracked frame (``t``, ``dets`` above
         min_confidence, ``found``, ``ms``, ``bid``, ``hz``), and per zone its
-        state (``zones``)."""
+        state (``zones``) and its place in the order the zones turned on
+        (``entered``)."""
         with self._lock:
             snap = {"status": self._status, "error": self._error,
                     "armed": self._controller is not None,
                     "cameras": {k: dict(v) for k, v in self._cams.items()},
                     "zones": {n: lg.state for n, lg in self._logic.items()},
+                    "entered": dict(self._entered),
                     "rules_error": self._rules_error}
         snap["rule_problems"] = self.rule_problems()
         return snap
@@ -987,4 +996,9 @@ class ClosedLoop(threading.Thread):
         log.last_ok[zone] = now
         if state != log.board_state.get(zone, False):
             log.event(zone, now, state, reason)
+            if state:
+                # The board numbers an entry whenever a capital reaches a
+                # zone it holds off, after a watchdog lapse too.
+                self._entries += 1
+                self._entered[zone] = self._entries
         return True

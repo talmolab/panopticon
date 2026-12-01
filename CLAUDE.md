@@ -29,6 +29,10 @@ checked by hand that no other one holds the hardware.
   module (plain scripts, no pytest, with `QT_QPA_PLATFORM=offscreen`):
   - `test_stim_compiler.py` and `test_stim_trace.py` after `stim_compiler.py`
     or `stim_trace.py`, and `test_collect.py` after `collect.py`;
+  - `test_sketch_host.py` after `stim_compiler.py` or `stim_trace.py` too. It
+    builds generated sketches for this computer and compares the pin with
+    the trace. It skips without a host C++ compiler, so run it with
+    `uv run --with ziglang`;
   - `test_stim_guard.py` and `test_widgets.py` after
     `widgets/stimulation_window.py`, `widgets/sidebar.py` or
     `widgets/stim_progress.py`;
@@ -686,8 +690,9 @@ and no Qt.
   `loop_to`. A pure loop has no source, so it must be pinned or it compiles to
   nothing.
 - An Ending block stops the recording. A loop keeps running, so bound it with a
-  parallel timer chain. Two chains on one pin fight over it, and
-  `pin_conflicts()` blocks Apply and Test.
+  parallel timer chain. Two chains on one pin fight over it, so
+  `pin_conflicts()` blocks Apply and Test and `compile_ino` refuses it. Zone
+  blocks of different zones are the one exception (Closed loop).
 - A stim block on a camera trigger pin (the profile's `trigger_pins`) injects
   edges into one camera and breaks block-ID alignment with no trace. Pins 0 and
   1 garble the serial link and the RDY ack. `compile_ino` raises for both, so
@@ -798,6 +803,34 @@ each zone's state to the board.
   period anchor is held one period old, so a mouse entering fires at once
   when a full period has passed and never sooner: re-entry cannot raise the
   rate above the block's frequency. No float reaches `updateStim()`.
+- Chains may share a pin when every block of theirs that drives it follows a
+  zone, and each zone on it belongs to one chain (`pin_conflicts()`). The
+  pin then goes to the zone entered last of those that hold an animal. The
+  sketch numbers each zone's entries in `zoneByte()`, and every other zone
+  block on the pin yields it as if its zone were out. Taking the pin over, a
+  block also waits while another chain holds it HIGH, or while the pin's
+  last rise by another chain is younger than the taking block's period. A
+  hand-over then never cuts a pulse short, and never pulses the pin faster
+  than the block taking it over. Every rise goes through `raisePin()`, which
+  keeps that last rise per shared pin, not per chain. A chain that has
+  finished or moved to another pin still counts, and rises on other pins
+  never do. The rise is kept no older than the longest period on the pin,
+  so a `micros()` wrap cannot revive it. On a shared pin a block's end
+  writes LOW only from the chain holding the pin HIGH, so it cannot cut
+  another chain's pulse. A sketch without a shared pin keeps the text it
+  had, byte for byte. Two animals in two zones on one pin leave the older
+  zone without pulses until the newer one empties.
+- `stim_trace.SharedPinModel` traces the same hand-overs, and
+  `stim_trace.pin_owners` is the rule the trace and the Expected stimulation
+  panel share. The entry order is the order of the `in` events in
+  `closed_loop.json`, which the window logs as it sends the bytes.
+  `ClosedLoop.snapshot()` carries it live as `entered`, counted at the same
+  events, a watchdog lapse's re-entry included. The board counts block
+  lengths in `millis()`, which runs up to 1 ms ahead of the trigger clock
+  where it reads zone bytes. A train keeps the clock of whatever set its
+  phase, and its rises fall a poll or two early on it. So the model puts
+  step boundaries `_MS_LEAD` early, and a rise due at a boundary on its own
+  clock comes first.
 - `send_zone()` never waits for the link. A start or stop holds it for
   seconds, and a skipped update is covered by the next one or the watchdog.
   It logs a refusal only when the reason changes: it runs many times a

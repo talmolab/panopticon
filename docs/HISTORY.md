@@ -1485,7 +1485,70 @@ Dead ends, do not retry:
 
 ---
 
-## 23. Standing dead ends (index)
+## 23. Zone blocks that share a pin (1 December 2026)
+
+- 2026-12-01: One laser with other settings in each zone (`49fd6a8`). Isaac
+  drew three rectangles side by side on cam5 and gave each zone its own
+  block on pin 53, at 20, 10 and 30 Hz with 2 ms pulses. Apply refused it,
+  as two chains on one pin. Lifting the refusal alone would not have done. A
+  zone stays on for five tracked frames after the mouse leaves, half a
+  second at 10 Hz. So as a mouse crosses into the next zone, both zones are
+  on for about 0.3 s. Both chains would then pulse pin 53, about 30 Hz
+  between them, and one chain's falling edge could cut the other's pulse
+  short.
+- 2026-12-01: The sketch now gives a shared pin to the zone entered last of
+  those that hold an animal (in `49fd6a8`). `zoneByte()` numbers each zone's
+  entries, and the other zone blocks on the pin yield as if their zone were
+  out. Taking the pin over, a block waits while another chain holds it HIGH,
+  or while the pin's last rise by another chain is younger than its own
+  period. A block's end writes the pin LOW only from the chain that holds it
+  HIGH. Chains may share a pin only this way. Every block that drives it
+  follows a zone, and each zone on it belongs to one chain. The 28 sketches
+  that compile on master, the rig's seven saved paradigms among them, keep
+  their text byte for byte. The three-zone sketch compiles for the Mega in
+  7,668 bytes of flash and 560 of RAM, against 7,020 and 542 with the zones
+  on three pins.
+- 2026-12-01: The firmware had been checked by its text only (for
+  `49fd6a8`). The new local-only test_sketch_host.py builds a generated
+  sketch for this computer with zig's C++, against a stand-in for the
+  Arduino API with a simulated clock, and records every edge on the pin. A
+  mouse walking from A to B to C and back to B pulsed each stretch at its
+  own zone's rate. Every pulse lasted 2.00 to 2.01 ms, and no two rises came
+  closer than the period of the zone holding the pin. Through each overlap
+  only the newer zone pulsed.
+- 2026-12-01: Ties decide the trace's pulse count (in `49fd6a8`). A zone
+  event at the instant the old owner's pulse was due: the board fired that
+  pulse first, and the new owner then waited a full period after it. A train
+  is anchored at its last poll before the instant that set its phase, so its
+  rises fall a poll early. Zone events and rises both sit on the 10 ms
+  trigger grid, so this is about one hand-over in five at 20 Hz. Block ends
+  tie too. The board counts block lengths in millis() from the paradigm's
+  start, up to 1 ms ahead of the trigger clock where it reads zone bytes. A
+  train phased by a block's start fired a 60 µs pulse at its block's end,
+  and one phased by a zone event did not. The model now orders both ties as
+  the board does. Over seven scenarios it matches the board's pulse count,
+  with the board's millisecond clock at 30, 200, 500 and 900 µs from the
+  trigger clock.
+- 2026-12-01: A review of the branch before its first rig run (in
+  `49fd6a8`). The hand-over wait first read each chain's own last rise. A
+  chain whose block had ended was skipped, so with zone B's chain over at
+  3.025 s, zone A fired 25 ms after B's last pulse. A rise on pin 52 counted
+  for pin 53, and delayed a 1/3 Hz pulse by 0.95 s. The sketch now keeps the
+  last rise per shared pin. The trace had pulsed at a block's end where the
+  board moved on first. The Expected stimulation panel counted entries when
+  the window's zone turned on, so after a watchdog lapse it lit the wrong
+  block. It now counts the bytes that turn a zone on at the board. Left as
+  found: on a pin no other chain shares, ZoneModel misses a pulse due at the
+  instant its zone turns off (board 21 pulses, model 20).
+- 2026-12-01: What sharing leaves (`49fd6a8`). Two animals in two zones on
+  one pin leave the older zone without pulses until the newer one empties.
+  After a watchdog lapse the window resends the zones in name order, so the
+  pin goes to the occupied zone whose letter comes last. Not yet run on the
+  rig.
+
+---
+
+## 24. Standing dead ends (index)
 
 Everything already tried or ruled out, so nobody spends a rig day on it again:
 

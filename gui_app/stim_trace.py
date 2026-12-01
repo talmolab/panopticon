@@ -160,27 +160,44 @@ class ZoneModel:
     """
 
     def __init__(self, events, fps: float, zone: str):
-        evs = sorted(((int(e["blockid"]), bool(e["in"]))
-                      for e in events or () if e.get("zone") == zone),
+        evs = sorted(((int(e["blockid"]), bool(e["in"]), k)
+                      for k, e in enumerate(events or ())
+                      if e.get("zone") == zone),
                      key=lambda e: e[0])
         self.intervals: list = []
+        #: Per interval, its entry's place in the order the zones were
+        #: entered: the position of its 'in' event in ``events``. The
+        #: window logs each event as it sends the byte, so the order of the
+        #: 'in' events is the order the board saw the zones entered.
+        self.entries: list = []
         on = None
-        for bid, z in evs:
+        for bid, z, k in evs:
             t = int(round((bid - 1) / fps * 1e6))
             if z and on is None:
-                on = t
+                on, entry = t, k
             elif not z and on is not None:
                 if t > on:
                     self.intervals.append((on, t))
+                    self.entries.append(entry)
                 on = None
         if on is not None:
             self.intervals.append((on, float("inf")))
+            self.entries.append(entry)
         self._starts = [a for a, _b in self.intervals]
         self._rises: dict = {}
 
-    def in_zone(self, t_us: int) -> bool:
+    def _interval(self, t_us) -> int | None:
         k = int(np.searchsorted(self._starts, t_us, side="right")) - 1
-        return k >= 0 and t_us < self.intervals[k][1]
+        return k if k >= 0 and t_us < self.intervals[k][1] else None
+
+    def in_zone(self, t_us: int) -> bool:
+        return self._interval(t_us) is not None
+
+    def entry(self, t_us) -> int | None:
+        """The entry the zone is in at ``t_us`` (its place in the order the
+        zones were entered, larger for later), or None while it is out."""
+        k = self._interval(t_us)
+        return None if k is None else self.entries[k]
 
     def rises(self, key, start_us: int, end_us: int, period_us: int) -> list:
         """The rising edges a zone train fired between its block's start
@@ -218,6 +235,207 @@ class ZoneModel:
         rises = self.rises(key, start_us, end_us, period_us)
         k = int(np.searchsorted(rises, t_us, side="right")) - 1
         return int(k >= 0 and t_us - rises[k] < pw_us and t_us < end_us)
+
+
+def shared_pins(chains: list) -> set:
+    """Pins that steps of more than one chain drive. Only zone steps can
+    share one (stim_compiler.pin_conflicts())."""
+    owners: dict = {}
+    for i, ch in enumerate(chains):
+        for s in ch["steps"]:
+            owners.setdefault(int(s["pin"]), set()).add(i)
+    return {p for p, o in owners.items() if len(o) > 1}
+
+
+def pin_owners(chains: list, steps_now: list, in_zone: dict,
+               entered: dict) -> dict:
+    """The chain that drives each shared pin now, as the sketch decides it.
+
+    ``steps_now`` holds each chain's running step (None once it finished),
+    ``in_zone`` each zone's state, and ``entered`` each zone's place in the
+    order the zones were entered (larger for later, None unknown). A pin
+    goes to the chain whose running step on it follows the zone entered
+    last of those that hold an animal. Every other zone step on the pin
+    yields it, as if its zone were out. A pin no such step holds is absent.
+    """
+    shared = shared_pins(chains)
+    best: dict = {}
+    for i, s in enumerate(steps_now):
+        if s is None or not is_zone_step(s) or not step_active(s):
+            continue
+        p, z = int(s["pin"]), str(s["zone"])
+        if p not in shared or not in_zone.get(z):
+            continue
+        k = entered.get(z)
+        k = -1 if k is None else k
+        if p not in best or k > best[p][1]:
+            best[p] = (i, k)
+    return {p: i for p, (i, _k) in best.items()}
+
+
+#: How far SharedPinModel puts a step's boundaries before the same instant on
+#: the trigger clock, in µs. It orders ties only: the board's block clock
+#: (millis()) runs up to 1 ms ahead of its trigger clock.
+_MS_LEAD = 0.5
+
+
+def _step_us(step: dict) -> int:
+    return int(round(_step_seconds(step) * 1e6))
+
+
+def _step_starts_us(chain: dict, end_us: int) -> list:
+    """The start of every step a chain runs from 0 to ``end_us``, and the
+    end of a chain that does not loop."""
+    steps, loop_to = chain["steps"], chain.get("loops_back_to_step")
+    if not steps:
+        return []
+    if loop_to is not None and sum(_step_us(s) for s in steps[loop_to:]) <= 0:
+        return [0]
+    out, acc, i = [], 0, 0
+    while acc <= end_us:
+        out.append(acc)
+        acc += _step_us(steps[i])
+        i += 1
+        if i >= len(steps):
+            if loop_to is None:
+                out.append(acc)
+                break
+            i = loop_to
+    return out
+
+
+class SharedPinModel:
+    """The pulses the sketch fires on a pin that zone steps of several
+    chains share, from the zones' models (ZoneModel).
+
+    RULE: the pin goes to one chain at a time (pin_owners()), and a chain
+    taking it over raises it only once no other chain's pulse is in flight
+    and the pin's last rise, when another chain made it, is a full period
+    of the taking step old.
+    Waiting, it holds its anchor as a step whose zone is out does, so its
+    pulses then follow its own phase. REASON: that is the sketch's
+    updateStim() on a shared pin, so the trace shows the pin the board
+    drove, never two trains interleaved.
+
+    Like ZoneModel, the model is exact on the zone events it is given.
+    Those carry the host's clock, a trigger or two from when the board
+    read the bytes, and a hand-over happens only at a zone event.
+
+    RULE: a step's start and end sit ``_MS_LEAD`` µs before the same
+    instant on the trigger clock, and a rise due at the same instant as a
+    boundary on its own clock comes first. REASON: the board counts block
+    lengths in millis() from the paradigm's start, so its block boundaries
+    fall up to 1 ms early. It reads zone bytes on the trigger clock. A
+    train keeps the clock of whatever set its phase, a block's start or a
+    zone event, and its rises fall a poll or two early on it. So at a block's
+    end a train phased by a block start fires a last runt pulse, and one
+    phased by a zone event does not. The lead only orders ties: the board's
+    true lead is unknown, up to 1 ms.
+    """
+
+    def __init__(self, chains: list, pin: int, models: dict, end_us: int):
+        self.pin = int(pin)
+        mine = [i for i, ch in enumerate(chains)
+                if any(int(s["pin"]) == self.pin for s in ch["steps"])]
+        zones = {str(s["zone"]) for i in mine for s in chains[i]["steps"]
+                 if int(s["pin"]) == self.pin and is_zone_step(s)}
+        lead = _MS_LEAD
+        points = {0}
+        for z in zones:
+            for a, b in models[z].intervals:
+                points.add(a)
+                if b != float("inf"):
+                    points.add(b)
+        for i in mine:
+            points.update(s - lead for s in _step_starts_us(chains[i], end_us))
+        points = sorted(p for p in points if p <= end_us)
+        # The segments between change points, each with the chain that owns
+        # the pin there, decided at its midpoint, clear of every boundary.
+        segs: list = []
+        for k, a in enumerate(points):
+            b = points[k + 1] if k + 1 < len(points) else end_us + 1
+            if b <= a:
+                continue
+            mid = (a + b) / 2.0
+            now, starts = [], {}
+            for i, ch in enumerate(chains):
+                # A step's boundaries sit `lead` early, so its own clock
+                # reads `lead` later.
+                idx, into = locate(ch["steps"], ch.get("loops_back_to_step"),
+                                   (mid + lead) / 1e6)
+                now.append(None if idx is None else ch["steps"][idx])
+                if idx is not None:
+                    starts[i] = (idx,
+                                 int(round(mid + lead - into * 1e6)) - lead)
+            owner = pin_owners(
+                chains, now,
+                {z: models[z].in_zone(mid) for z in zones},
+                {z: models[z].entry(mid) for z in zones}).get(self.pin)
+            if owner is None:
+                continue
+            run = (owner,) + starts[owner]
+            if segs and segs[-1][1] == a and segs[-1][2] == run:
+                segs[-1] = (segs[-1][0], b, run)
+            else:
+                segs.append((a, b, run))
+        self.owned: dict = {i: [] for i in mine}
+        self.pulses: dict = {i: [] for i in mine}
+        # The pin's last rise and the chain that made it, None before any:
+        # the sketch keeps them per shared pin (raisePin()), whichever chain
+        # raised it and wherever that chain has gone since.
+        last = None
+        busy = 0                             # the end of the pin's last pulse
+        anchors: dict = {}
+        for a, b, (i, idx, start) in segs:
+            self.owned[i].append((a, b))
+            step = chains[i]["steps"][idx]
+            kind, _duty = drive_mode(step["freq_hz"], step["pulse_width_ms"])
+            period_us, pw_us, _ = block_timing({
+                "freq": step["freq_hz"], "pw": step["pulse_width_ms"],
+                "dur": 0})
+            end = start + _step_us(step)
+            b = min(b, end)
+            w = max(a, busy)
+            if last is not None and last[1] != i:
+                w = max(w, last[0] + period_us)
+            if w >= b:
+                continue
+            if kind != "train":
+                # Held HIGH from the take-over until the pin is given up.
+                self.pulses[i].append((w, b))
+                last, busy = (w, i), b
+                continue
+            key = (i, idx, start)
+            anchor = anchors.get(key, start)
+            first = (a if a == start and w == a
+                     else max(w, anchor + period_us))
+            r = first
+            # A rise due at the instant the pin changes hands, or the block
+            # ends, on the rise's own clock comes first: the sketch anchors a
+            # train at its last poll before the instant that set its phase,
+            # so its rises fall a poll early on that clock.
+            while r <= b and r <= end:
+                self.pulses[i].append((r, min(r + pw_us, end)))
+                anchors[key] = r
+                last = (r, i)
+                busy = max(busy, min(r + pw_us, end))
+                r += period_us
+        self._own_starts = {i: [s[0] for s in v] for i, v in self.owned.items()}
+        self._rise_at = {i: [p[0] for p in v] for i, v in self.pulses.items()}
+
+    def owns(self, i: int, t_us) -> bool:
+        """Whether chain ``i`` holds the pin at ``t_us``."""
+        spans = self.owned.get(i, [])
+        k = int(np.searchsorted(self._own_starts.get(i, []), t_us,
+                                side="right")) - 1
+        return k >= 0 and t_us < spans[k][1]
+
+    def level(self, i: int, t_us) -> int:
+        """The level chain ``i`` drove the pin to at ``t_us``."""
+        pulses = self.pulses.get(i, [])
+        k = int(np.searchsorted(self._rise_at.get(i, []), t_us,
+                                side="right")) - 1
+        return int(k >= 0 and t_us < pulses[k][1])
 
 
 def step_active(step: dict) -> bool:
@@ -294,8 +512,10 @@ def build_rows(paradigm: dict, blockids: np.ndarray, fps: float,
     A paradigm with zone steps adds a ``zone_<name>_in`` column per zone,
     before the frame columns, from ``zone_events`` (closed_loop.json, read
     by ZoneModel). A zone step is active only while its zone is in, and its
-    pin follows the pulses the sketch fires (ZoneModel). A paradigm without
-    zone steps has the columns it always had.
+    pin follows the pulses the sketch fires (ZoneModel). On a pin that zone
+    steps of several chains share, a zone step is active only while its
+    chain holds the pin (SharedPinModel). A paradigm without zone steps has
+    the columns it always had.
     """
     chains = resolve_chains(paradigm)
     pins = sorted({int(s["pin"]) for c in chains for s in c["steps"]})
@@ -312,6 +532,9 @@ def build_rows(paradigm: dict, blockids: np.ndarray, fps: float,
     fields += [f"frame_{nm}" for nm in camera_frames]
 
     b = _unwrap_blockids(np.asarray(blockids))
+    end_us = int(round((int(b.max()) - 1) / fps * 1e6)) if b.size else 0
+    shared = {p: SharedPinModel(chains, p, models, end_us)
+              for p in shared_pins(chains)} if names else {}
     rows = []
     for k, bid in enumerate(b):
         t = (int(bid) - 1) / fps          # blockid is 1-based from trigger start
@@ -330,7 +553,11 @@ def build_rows(paradigm: dict, blockids: np.ndarray, fps: float,
                 continue
             step = ch["steps"][idx]
             active = step_active(step)
-            if is_zone_step(step):
+            pin = int(step["pin"])
+            if is_zone_step(step) and pin in shared:
+                active = active and shared[pin].owns(i, t_us)
+                level = shared[pin].level(i, t_us)
+            elif is_zone_step(step):
                 z = str(step["zone"])
                 active = active and in_zone[z]
                 start_us = t_us - int(round(into * 1e6))
@@ -343,7 +570,6 @@ def build_rows(paradigm: dict, blockids: np.ndarray, fps: float,
                     f"chain{i}_active": int(active),
                     f"chain{i}_freq_hz": step["freq_hz"],
                     f"chain{i}_pw_ms": step["pulse_width_ms"]}
-            pin = int(step["pin"])
             levels[pin] = max(levels[pin], level)
         row["any_active"] = int(any_active)
         row |= {f"pin{p}_ttl": levels[p] for p in pins}

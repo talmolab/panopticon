@@ -364,7 +364,8 @@ the trigger board's firmware.
 ### Chain
 
 One connected sequence of blocks in a paradigm. Chains run at the same time, so two
-chains on one pin are refused.
+chains on one pin are refused, unless each follows a zone of its own there
+([Closed-loop stimulation](CLOSED_LOOP.md#5-how-it-behaves)).
 
 ### Apply
 

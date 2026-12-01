@@ -463,7 +463,7 @@ to read the pairwise plot.
 | `block(s) form a loop with no starting block, so they would never run.` | Select one block of the loop and tick **Starting**. |
 | `cannot carry a stim waveform:` with `camera trigger line` | The block is on a camera's trigger pin, where extra edges would break that camera's alignment. Move it to a free pin. |
 | `cannot carry a stim waveform:` with `UART RX0/TX0` | Pins 0 and 1 carry the serial link. Move the block. |
-| `is driven by more than one chain.` | Two chains on one pin fight over it. Give each its own pin, or join them into one chain. |
+| `is driven by more than one chain.` | Two chains on one pin fight over it. Give each its own pin, or join them into one chain. Chains can share a pin only when every block that drives it follows a zone, each zone in one chain ([Closed-loop stimulation](CLOSED_LOOP.md#5-how-it-behaves)). |
 | `100% duty — constant ON, not <n> Hz` | The pulse width is at least the period, so the pin never returns low. Fix the numbers, or keep it for a constant output. |
 | `The last Apply FAILED, so the board does not carry this paradigm.` | Press **Apply** again and let it succeed. |
 | `The trigger board did not acknowledge the start command, so the paradigm would not run.` | From Test. Check the board is connected and runs Panopticon's sketch. |
