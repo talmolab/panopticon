@@ -183,8 +183,13 @@ class ZoneModel:
         if on is not None:
             self.intervals.append((on, float("inf")))
             self.entries.append(entry)
-        self._starts = [a for a, _b in self.intervals]
+        # RULE: every table searched once per frame is a numpy array, built
+        # once. REASON: np.searchsorted converts a list to an array on every
+        # call, which makes the trace quadratic in a recording's length and
+        # holds a long closed-loop recording's finalize for minutes.
+        self._starts = np.asarray([a for a, _b in self.intervals])
         self._rises: dict = {}
+        self._rise_arrays: dict = {}
 
     def _interval(self, t_us) -> int | None:
         k = int(np.searchsorted(self._starts, t_us, side="right")) - 1
@@ -219,6 +224,7 @@ class ZoneModel:
             if len(out) > before:
                 anchor = out[-1]
         self._rises[key] = out
+        self._rise_arrays[key] = np.asarray(out)
         return out
 
     def level(self, key, step: dict, start_us: int, t_us: int) -> int:
@@ -233,7 +239,8 @@ class ZoneModel:
                                             "dur": 0})
         end_us = start_us + int(round(_step_seconds(step) * 1e6))
         rises = self.rises(key, start_us, end_us, period_us)
-        k = int(np.searchsorted(rises, t_us, side="right")) - 1
+        k = int(np.searchsorted(self._rise_arrays[key], t_us,
+                                side="right")) - 1
         return int(k >= 0 and t_us - rises[k] < pw_us and t_us < end_us)
 
 
@@ -277,6 +284,9 @@ def pin_owners(chains: list, steps_now: list, in_zone: dict,
 #: the trigger clock, in µs. It orders ties only: the board's block clock
 #: (millis()) runs up to 1 ms ahead of its trigger clock.
 _MS_LEAD = 0.5
+
+#: The table of a chain that never drives the pin.
+_NONE = np.empty(0)
 
 
 def _step_us(step: dict) -> int:
@@ -420,20 +430,24 @@ class SharedPinModel:
                 last = (r, i)
                 busy = max(busy, min(r + pw_us, end))
                 r += period_us
-        self._own_starts = {i: [s[0] for s in v] for i, v in self.owned.items()}
-        self._rise_at = {i: [p[0] for p in v] for i, v in self.pulses.items()}
+        # Arrays built once, as ZoneModel's: searchsorted would convert a
+        # list on every frame.
+        self._own_starts = {i: np.asarray([s[0] for s in v])
+                            for i, v in self.owned.items()}
+        self._rise_at = {i: np.asarray([p[0] for p in v])
+                         for i, v in self.pulses.items()}
 
     def owns(self, i: int, t_us) -> bool:
         """Whether chain ``i`` holds the pin at ``t_us``."""
         spans = self.owned.get(i, [])
-        k = int(np.searchsorted(self._own_starts.get(i, []), t_us,
+        k = int(np.searchsorted(self._own_starts.get(i, _NONE), t_us,
                                 side="right")) - 1
         return k >= 0 and t_us < spans[k][1]
 
     def level(self, i: int, t_us) -> int:
         """The level chain ``i`` drove the pin to at ``t_us``."""
         pulses = self.pulses.get(i, [])
-        k = int(np.searchsorted(self._rise_at.get(i, []), t_us,
+        k = int(np.searchsorted(self._rise_at.get(i, _NONE), t_us,
                                 side="right")) - 1
         return int(k >= 0 and t_us < pulses[k][1])
 
