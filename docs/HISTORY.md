@@ -1569,7 +1569,22 @@ Dead ends, do not retry:
 
 ---
 
-## 25. Standing dead ends (index)
+## 25. Calibration at 60 fps (9 December 2026)
+
+- 2026-12-09: The reference rig calibrates at 60 fps instead of 30
+  (`d72d7a3`). Isaac asked for it so that the coverage display's pair edges
+  would fill faster. The 5 ms calibration exposure stays under the new
+  ceiling of 10.6 ms. The display counts detection ticks, not frames, and
+  ticks ran at 4.1 to 4.2 a second through the 30 fps calibration of
+  11-30. Each tick reads every camera's newest full frame, so a faster
+  trigger alone gives no more ticks. It doubles the full-frame copies the
+  grab threads make for the display, and the calibration videos' size. The
+  first 60 fps calibration's `[hud] coverage ticks/s` lines and its time to
+  READY decide whether to keep it. Not yet run on the rig.
+
+---
+
+## 26. Standing dead ends (index)
 
 Everything already tried or ruled out, so nobody spends a rig day on it again:
 
