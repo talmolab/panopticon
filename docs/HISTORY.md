@@ -1548,7 +1548,28 @@ Dead ends, do not retry:
 
 ---
 
-## 24. Standing dead ends (index)
+## 24. The stim trace on long closed-loop recordings (9 December 2026)
+
+- 2026-12-09: "Finishing..." after a long closed-loop recording (`04423e2`).
+  After Stop the window sat on it for about 4 s after a 10-minute recording,
+  62 s after 38 minutes and 145 s after 50 minutes (130 to 161 s on
+  12-07). The time grew with the square of the length. The log's finalize
+  lines put it in `stim_trace.csv`, not the encode. A profile of
+  `write_trace` on a copy of a 50-minute recording (about 300,000 frames)
+  took 242 s, 220 s of them in numpy converting lists to arrays.
+  `np.searchsorted` was called once per frame on Python lists: ZoneModel's
+  interval starts and cached rises, and SharedPinModel's owned spans and
+  pulse rises. Each call copied the whole list into a new array. The tables
+  are now arrays, built once. The trace is byte for byte the same. The three
+  closed-loop recordings of 12-09 match the app's own `stim_trace.csv`, in
+  3.7 to 4.0 s each. The 23 shared-pin recordings of 12-01 match master's,
+  in 1.2 to 1.4 s instead of 11 to 14 s. The local-only
+  `test_closed_loop.py` test 6d fails when any searchsorted on the trace's
+  per-frame path is given a list.
+
+---
+
+## 25. Standing dead ends (index)
 
 Everything already tried or ruled out, so nobody spends a rig day on it again:
 
