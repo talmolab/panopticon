@@ -386,10 +386,10 @@ cannot reach a recording.
 
 ### Calibration exposure
 
-Calibration runs the arithmetic the other way. At a 30 fps
-`calibration_frame_rate` the period is 33.3 ms instead of 10 ms, so
+Calibration runs the arithmetic the other way. At the reference rig's 60 fps
+`calibration_frame_rate` the period is 16.7 ms instead of 10 ms, so
 [`calibration_exposure_us`](CONFIGURATION.md#calibration_exposure_us) can be
-much longer than any recording exposure; the reference rig uses 5 ms. How fast
+longer than any recording exposure; the reference rig uses 5 ms. How fast
 the board moves limits it in practice
 ([calibration_exposure_us](CONFIGURATION.md#calibration_exposure_us)).
 
