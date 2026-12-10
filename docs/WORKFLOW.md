@@ -250,7 +250,7 @@ That's it! The calibration is saved in the session's `calibration/` folder.
 
 ### If something looks different
 
-- **The panes look brighter than usual.** Nothing's wrong. A calibration uses its own exposure and gain from the profile (`calibration_exposure_us`, `calibration_gain_db`) and runs at `calibration_frame_rate`, 30 fps on our rig. The next recording goes back to the usual settings.
+- **The panes look brighter than usual.** Nothing's wrong. A calibration uses its own exposure and gain from the profile (`calibration_exposure_us`, `calibration_gain_db`) and runs at `calibration_frame_rate`, 60 fps on our rig. The next recording goes back to the usual settings.
 - **A node never lights up.** Its camera can't see the board. Check the camera's view and its focus.
 - **The board is too dark to detect.** Add infrared light first, then raise `calibration_exposure_us` in the profile. The brightness and contrast sliders won't help.
 - **The display stops filling in.** The caption under the graph names what's short, and [The calibration coverage HUD](OVERVIEW.md#the-calibration-coverage-hud) explains each figure. For two cameras that face each other, try holding the board edge-on between them.

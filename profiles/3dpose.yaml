@@ -16,7 +16,7 @@ metadata_defaults:
 frame_width: 1920
 frame_height: 1200
 frame_rate: 100
-calibration_frame_rate: 30   # a slowly waved board gains nothing from 100 fps
+calibration_frame_rate: 60
 quality: 28
 # Cameras finished at once after Stop: mp4 copies here, encodes in raw mode.
 encode_parallel: 3
@@ -62,15 +62,15 @@ camera_serials: ["41920544", "41920545", "41920546", "41920547", "41920548",
 # The ChArUco board needs more light than the experiment does, most of all with
 # the room dimmed to keep the wireless optostim receiver from triggering. In
 # trigger mode each frame needs exposure + 1/AcquisitionFrameRate (1/165 s here),
-# so the exposure ceiling is 3.94 ms at 100 fps and 27.3 ms at 30 fps, and
-# Panopticon keeps exposure at 90% of it or less (3.55 ms and 24.5 ms).
+# so the exposure ceiling is 3.94 ms at 100 fps and 10.6 ms at 60 fps, and
+# Panopticon keeps exposure at 90% of it or less (3.55 ms and 9.55 ms).
 #
 # These apply to calibration only. Each recording restores the .pfs values, so
 # a long calibration exposure cannot reach a 100 fps recording, where it would
 # make the cameras skip triggers. A value over the ceiling is lowered, and the
 # exposure log line says CLAMPED.
 #
-# At 30 fps motion blur limits the exposure long before the ceiling does: a
+# At 60 fps motion blur limits the exposure long before the ceiling does: a
 # board moved briskly smears and its corners stop being found. Move the board
 # slowly and pause at each pose. If it is still too dark, raise
 # calibration_gain_db next (each +6 dB doubles signal, and noise with it).

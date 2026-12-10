@@ -396,14 +396,15 @@ Integer, Hz. Default `100`. Reference rig: `100`.
 
 #### `calibration_frame_rate`
 
-Integer, Hz. Default `30`. Reference rig: `30`.
+Integer, Hz. Default `30`. Reference rig: `60`.
 
 - Does: The trigger rate while calibrating. Its longer period leaves room for a
   longer calibration exposure.
 - Change when: Rarely. Lower it if the board is too dark with the calibration
   exposure at its ceiling.
-- Goes wrong: A higher rate gives a hand-moved board nothing and shortens the
-  exposure ceiling. The `trigger_rate_limit` rule of `frame_rate` applies here
+- Goes wrong: A higher rate shortens the exposure ceiling and makes larger
+  calibration videos. It does not fill the coverage display faster: that
+  counts detection ticks, a few a second, not frames. The `trigger_rate_limit` rule of `frame_rate` applies here
   too. On FLIR, each camera's limits at this rate are checked when calibration
   starts.
 
@@ -1680,7 +1681,8 @@ With `trigger_rate_limit: 165`:
 | Frame rate | Trigger period | Ceiling | 90% of it |
 |---|---|---|---|
 | 100 fps (recording) | 10.0 ms | 3.94 ms | 3.55 ms |
-| 30 fps (calibration) | 33.3 ms | 27.3 ms | 24.5 ms |
+| 60 fps (calibration) | 16.7 ms | 10.6 ms | 9.55 ms |
+| 30 fps (the default calibration rate) | 33.3 ms | 27.3 ms | 24.5 ms |
 
 A camera over its ceiling ignores the next trigger. With
 [frame-ID block IDs](GLOSSARY.md#block-id) (every Basler camera, and a FLIR camera
